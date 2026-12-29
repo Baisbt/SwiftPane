@@ -272,10 +272,26 @@ fn create(preference: Option<std::path::PathBuf>) -> Result<HWND> {
         let restored = preference
             .as_deref()
             .is_none_or(|path| integration.load(hwnd, path));
+        let auto_check = preference.as_deref().is_some_and(crate::update::auto_check);
+        // Startup is check-only. A download always requires a separate user action.
+        let update_rx = if auto_check {
+            crate::update::start(hwnd, None)
+        } else {
+            None
+        };
+        let update = if update_rx.is_some() {
+            crate::update::Status::Checking
+        } else if auto_check {
+            crate::update::Status::Failed("无法启动更新检查")
+        } else {
+            crate::update::Status::Ready
+        };
         let state = App {
-            update_rx: None,
+            update_rx,
             settings: None,
             panel: Panel {
+                auto_check,
+                update,
                 curve: preference
                     .as_deref()
                     .map(crate::panel::Curve::load)
@@ -1536,6 +1552,9 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                         }
                         Err(reason) => app(|a| a.panel.update = Status::Failed(reason)),
                     }
+                }
+                if IsWindowVisible(hwnd).as_bool() {
+                    redraw(hwnd);
                 }
                 settings::repaint();
             }

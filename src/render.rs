@@ -222,6 +222,10 @@ impl Canvas {
         Ok(())
     }
 
+    fn update_dot(&self, x: f32, y: f32, bg: u32) {
+        self.dot(x, y, 5.5, bg);
+        self.dot(x, y, 4., 0xF04452);
+    }
     fn header_actions(&self, p: &Panel) {
         let palette = p.theme.palette();
         if p.theme == crate::theme::Theme::Dark {
@@ -242,6 +246,9 @@ impl Canvas {
             );
         }
         self.label(Settings.bounds(), "\u{e713}", &self.icon, palette.text);
+        if p.update.available() {
+            self.update_dot(355., 24., palette.background);
+        }
     }
 
     fn draw_art(&self, pixels: &[u8], dest: Rect, opacity: f32) -> bool {

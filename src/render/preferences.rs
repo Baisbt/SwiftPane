@@ -18,6 +18,7 @@ const SECTIONS: [(&str, &str); 5] = [
 pub enum Action {
     Tab(usize),
     CheckUpdate,
+    AutoCheck,
     Releases,
     Repository,
     Style(Option<Theme>),
@@ -75,8 +76,9 @@ impl View {
             }
             4 => v.extend([
                 (CheckUpdate, Rect(556., 235., 130., 42.)),
-                (Repository, Rect(222., 321., 486., 55.)),
-                (Releases, Rect(222., 376., 486., 55.)),
+                (AutoCheck, Rect(222., 300., 486., 60.)),
+                (Repository, Rect(222., 376., 236., 54.)),
+                (Releases, Rect(472., 376., 236., 54.)),
             ]),
             _ => v.extend([
                 (LEVEL, RAIL.inset(-12.)),
@@ -207,9 +209,9 @@ impl Canvas {
                     &self.value,
                     c.accent,
                 );
-                self.surface(Rect(222., 211., 486., 90.), c);
+                self.surface(Rect(222., 211., 486., 149.), c);
                 let detail = match &p.update {
-                    Status::Ready => "点击检查更新时才会连接 GitHub".to_owned(),
+                    Status::Ready => "从 GitHub 获取最新正式版".to_owned(),
                     Status::Checking => "正在获取最新版本信息…".into(),
                     Status::Downloading(n) => format!("正在下载  {n}%  ·  完成后自动重启"),
                     Status::Verifying => "正在校验更新文件…".into(),
@@ -235,8 +237,10 @@ impl Canvas {
                         self.fill(Rect(244., 286., 282. * n as f32 / 100., 4.), 2., c.accent);
                     }
                 }
-                self.surface(Rect(222., 321., 486., 110.), c);
-                self.fill(Rect(244., 375., 442., 1.), 0., c.divider);
+                if p.update.available() {
+                    self.update_dot(315., 242., c.card);
+                }
+                self.fill(Rect(244., 299., 442., 1.), 0., c.divider);
             }
             _ => {
                 self.surface(Rect(222., 98., 486., 112.), c);
@@ -342,12 +346,45 @@ impl Canvas {
                         if busy { c.secondary } else { c.on_accent },
                     );
                 }
-                Releases | Repository => {
+                AutoCheck => {
                     if hot {
                         self.fill(r.inset(4.), 11., c.hover);
                     }
                     self.label(
-                        Rect(244., r.1, 342., r.3),
+                        Rect(244., y - 22., 340., 22.),
+                        "启动时自动检查更新",
+                        &self.body,
+                        c.text,
+                    );
+                    self.label(
+                        Rect(244., y + 1., 360., 22.),
+                        "发现新版时显示红点，不自动下载",
+                        &self.subtitle,
+                        c.secondary,
+                    );
+                    self.fill(
+                        Rect(642., y - 12., 44., 24.),
+                        12.,
+                        if p.auto_check { c.accent } else { c.track },
+                    );
+                    self.dot(
+                        if p.auto_check { 674. } else { 654. },
+                        y,
+                        8.,
+                        if p.auto_check {
+                            c.on_accent
+                        } else {
+                            c.secondary
+                        },
+                    );
+                }
+                Releases | Repository => {
+                    self.surface(r, c);
+                    if hot {
+                        self.fill(r.inset(4.), 11., c.hover);
+                    }
+                    self.label(
+                        Rect(r.0 + 22., r.1, 166., r.3),
                         if a == Repository {
                             "GitHub 项目主页"
                         } else {
@@ -357,7 +394,7 @@ impl Canvas {
                         c.text,
                     );
                     self.label(
-                        Rect(650., r.1, 40., r.3),
+                        Rect(r.0 + 182., r.1, 40., r.3),
                         "\u{e8a7}",
                         &self.icon,
                         c.secondary,
@@ -372,6 +409,9 @@ impl Canvas {
                     let ink = if selected { c.accent } else { c.text };
                     self.label(Rect(24., r.1, 32., r.3), SECTIONS[i].0, &self.icon, ink);
                     self.label(Rect(66., r.1, 108., r.3), SECTIONS[i].1, &self.body, ink);
+                    if i == 4 && p.update.available() {
+                        self.update_dot(156., y, c.card);
+                    }
                 }
                 Style(mode) => {
                     let selected = if p.follow_system {

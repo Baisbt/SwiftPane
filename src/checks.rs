@@ -284,12 +284,18 @@ fn preview() {
                 ("-bt", panel::Page::Bluetooth),
                 ("-wifi", panel::Page::Wifi),
                 ("-outputs", panel::Page::Outputs),
+                ("-badge", panel::Page::Home),
                 ("-bili", panel::Page::Home),
                 ("-douyin", panel::Page::Home),
                 ("-bt-link", panel::Page::Bluetooth),
                 ("-wifi-link", panel::Page::Wifi),
             ] {
                 p.navigate(page);
+                p.update = if suffix == "-badge" {
+                    crate::update::Status::New("0.5.0".into())
+                } else {
+                    Default::default()
+                };
                 p.state.track.as_mut().unwrap().art = match suffix {
                     "-bili" | "-douyin" => Some(media::preview_badge(suffix == "-bili")),
                     _ => None,
@@ -395,10 +401,24 @@ fn settings_preview() {
         };
         for (name, theme) in [("dark", theme::Theme::Dark), ("light", theme::Theme::Light)] {
             p.theme = theme;
-            for (tab, section) in ["settings", "shortcuts", "curves", "displays", "about"]
-                .iter()
-                .enumerate()
+            for (tab, section) in [
+                "settings",
+                "shortcuts",
+                "curves",
+                "displays",
+                "about",
+                "badge-about",
+            ]
+            .iter()
+            .enumerate()
             {
+                p.auto_check = tab == 5;
+                p.update = if p.auto_check {
+                    crate::update::Status::New("0.5.0".into())
+                } else {
+                    Default::default()
+                };
+                let tab = tab.min(4);
                 canvas
                     .preferences(
                         dc,

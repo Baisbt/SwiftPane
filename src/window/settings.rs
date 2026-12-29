@@ -296,6 +296,17 @@ fn invoke(hwnd: HWND, action: Action) {
         return;
     };
     match action {
+        Action::AutoCheck => app(|a| {
+            let on = !a.panel.auto_check;
+            if a.preference
+                .as_deref()
+                .is_some_and(|path| crate::update::save_auto_check(path, on).is_ok())
+            {
+                a.panel.auto_check = on;
+            } else {
+                a.panel.notice = Some("无法保存更新设置");
+            }
+        }),
         Action::CheckUpdate => check_version(host),
         Action::Repository => open_site(hwnd, crate::update::REPO),
         Action::Releases => open_site(hwnd, crate::update::RELEASES),

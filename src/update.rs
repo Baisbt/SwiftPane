@@ -22,6 +22,45 @@ pub enum Status {
     Failed(&'static str),
 }
 
+impl Status {
+    pub fn available(&self) -> bool {
+        matches!(self, Self::New(_))
+    }
+}
+
+pub fn auto_check(path: &Path) -> bool {
+    fs::read_to_string(path.with_file_name("check-updates.txt")).is_ok_and(|s| s.trim() == "on")
+}
+pub fn save_auto_check(path: &Path, enabled: bool) -> std::io::Result<()> {
+    let file = path.with_file_name("check-updates.txt");
+    if let Some(dir) = file.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    fs::write(file, if enabled { "on" } else { "off" })
+}
+
+#[test]
+fn startup_check_preference_and_badge() {
+    let root = std::env::temp_dir().join(format!("swiftpane-pref-{}", std::process::id()));
+    let path = root.join("theme.txt");
+    assert!(!auto_check(&path));
+    for enabled in [true, false] {
+        save_auto_check(&path, enabled).unwrap();
+        assert_eq!(auto_check(&path), enabled);
+    }
+    fs::remove_file(root.join("check-updates.txt")).unwrap();
+    fs::remove_dir(root).unwrap();
+    assert!(Status::New("0.4.0".into()).available());
+    for status in [
+        Status::Ready,
+        Status::Checking,
+        Status::Current,
+        Status::Failed("offline"),
+    ] {
+        assert!(!status.available());
+    }
+}
+
 struct Handle(*mut c_void);
 impl Handle {
     fn new(p: *mut c_void) -> Option<Self> {
