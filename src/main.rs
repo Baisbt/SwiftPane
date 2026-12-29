@@ -18,6 +18,7 @@ mod render;
 mod theme;
 mod glyph;
 mod tray;
+mod update;
 mod wifi;
 mod window;
 

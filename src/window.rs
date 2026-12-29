@@ -105,6 +105,7 @@ impl Drop for Apartment {
 }
 
 struct App {
+    update_rx: Option<std::sync::mpsc::Receiver<crate::update::Event>>,
     settings: Option<settings::Settings>,
     panel: Panel,
     preference: Option<std::path::PathBuf>,
@@ -272,6 +273,7 @@ fn create(preference: Option<std::path::PathBuf>) -> Result<HWND> {
             .as_deref()
             .is_none_or(|path| integration.load(hwnd, path));
         let state = App {
+            update_rx: None,
             settings: None,
             panel: Panel {
                 curve: preference
@@ -1506,6 +1508,37 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 redraw(hwnd);
             }
             tray::SET_THEME => set_theme(hwnd, if wp.0 == 3 { Theme::Light } else { Theme::Dark }),
+            crate::update::READY_MSG => {
+                use crate::update::{Event, Status};
+                let package = app(|a| {
+                    let event = a.update_rx.as_ref()?.try_recv().ok()?;
+                    match event {
+                        Event::Progress(status) => a.panel.update = status,
+                        Event::Done(status) => {
+                            a.update_rx = None;
+                            a.panel.update = status;
+                        }
+                        Event::Install(package) => {
+                            a.update_rx = None;
+                            return Some(package);
+                        }
+                    }
+                    None
+                });
+                if let Some(package) = package {
+                    match package.install() {
+                        Ok(installed) => {
+                            // Release the window class instance, tray icon and hotkeys
+                            // before the new process performs its single-instance check.
+                            SendMessageW(hwnd, WM_CLOSE, None, None);
+                            installed.restart();
+                            return LRESULT(0);
+                        }
+                        Err(reason) => app(|a| a.panel.update = Status::Failed(reason)),
+                    }
+                }
+                settings::repaint();
+            }
             tray::EXIT | WM_CLOSE => {
                 let prefs = settings::current();
                 if !prefs.0.is_null() {

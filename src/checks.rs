@@ -337,7 +337,7 @@ fn preview() {
 fn settings_hit_areas() {
     use render::preferences::*;
     let p = sample_panel();
-    for tab in 0..4 {
+    for tab in 0..5 {
         let view = View {
             tab,
             ..Default::default()
@@ -395,7 +395,7 @@ fn settings_preview() {
         };
         for (name, theme) in [("dark", theme::Theme::Dark), ("light", theme::Theme::Light)] {
             p.theme = theme;
-            for (tab, section) in ["settings", "shortcuts", "curves", "displays"]
+            for (tab, section) in ["settings", "shortcuts", "curves", "displays", "about"]
                 .iter()
                 .enumerate()
             {

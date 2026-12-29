@@ -2,7 +2,7 @@
 
 Windows 11 x64 的单文件快捷设置面板。用 **Ctrl + Alt + Q** 控制音乐、亮度、蓝牙和 WLAN，用 **Ctrl + Alt + M** 直接调节各个应用的音量。
 
-**[下载 SwiftPane.exe](https://github.com/Baisbt/SwiftPane/releases/latest/download/SwiftPane.exe)** · [更新记录与 SHA-256](https://github.com/Baisbt/SwiftPane/releases) · [显示器适配](#显示器适配) · [从源码构建](#从源码构建)
+**[下载 SwiftPane.exe](https://github.com/Baisbt/SwiftPane/releases/latest/download/SwiftPane.exe)** · [更新记录与 SHA-256](https://github.com/Baisbt/SwiftPane/releases) · [应用内更新](#应用内更新) · [显示器适配](#显示器适配) · [从源码构建](#从源码构建)
 
 | 深色模式 | 浅色模式 |
 | --- | --- |
@@ -13,7 +13,7 @@ Windows 11 x64 的单文件快捷设置面板。用 **Ctrl + Alt + Q** 控制音
 ## 安装与升级
 
 - **首次使用**　把 `SwiftPane.exe` 放到固定目录并双击运行。托盘图标是两根滑杆，可能位于折叠菜单中。默认不接管系统入口，也不开机自启。
-- **从 v0.1.0 升级**　右键托盘图标退出旧版，覆盖原位置的 EXE 后重新运行。个人设置位于 `%LOCALAPPDATA%\SwiftPane`，无需删除或重新配置。
+- **从公开版 v0.1.0 或 v0.2.0 升级**　右键托盘图标退出旧版，覆盖原位置的 EXE 后重新运行。从 v0.3.0 起，后续版本可在「设置 → 关于」中更新。个人设置位于 `%LOCALAPPDATA%\SwiftPane`，无需删除或重新配置。
 - **校验下载**　在文件所在目录打开 PowerShell，运行 `Get-FileHash .\SwiftPane.exe -Algorithm SHA256`，与对应 Release 的校验值比对。
 - **移除**　先关闭开机自启，再退出程序并删除 EXE。如需清除偏好，可另行删除配置目录。
 
@@ -32,7 +32,7 @@ Windows 11 x64 的单文件快捷设置面板。用 **Ctrl + Alt + Q** 控制音
 
 ## 独立设置窗口
 
-点击齿轮打开设置。左侧可直接切换四个分类，修改即时保存。关闭设置窗口后，SwiftPane 继续在托盘运行。
+点击齿轮打开设置。左侧可直接切换五个分类，修改即时保存。关闭设置窗口后，SwiftPane 继续在托盘运行。
 
 ![独立设置窗口，常规和主题选项](docs/light-settings.png)
 
@@ -40,6 +40,7 @@ Windows 11 x64 的单文件快捷设置面板。用 **Ctrl + Alt + Q** 控制音
 - **快捷入口**　可选接管主任务栏的网络、音量、电池入口和系统快捷键。通过 Windows UI Automation 识别简体中文或英文任务栏按钮，识别失败时保留系统行为。启用接管时使用进程内输入钩子，不记录输入，退出后恢复系统行为。
 - **音量**　直接选择系统默认、感知音量或对数音量，切换曲线不改变当前实际音量。
 - **显示器适配**　查看接口、调节亮度、导入和编辑本地方案。
+- **关于**　查看当前版本，手动检查更新，或打开 GitHub 项目主页与发布记录。
 
 <details>
 <summary>查看深色设置、快捷入口和音量曲线</summary>
@@ -93,6 +94,27 @@ Windows 11 x64 的单文件快捷设置面板。用 **Ctrl + Alt + Q** 控制音
 ### 接入厂商专用协议
 
 若标准接口无法满足需求，可将 [驱动接口](src/display_driver.rs)、[内屏实现](src/brightness.rs) 和厂商 SDK 文档交给 AI，编写实现 `BrightnessDriver` 的 Rust 模块。将模块注册到 `display_driver::open` 中，按型号分派，并用实例路径和 HMONITOR 核对当前屏幕。无法唯一匹配时返回 None。读取返回 0–100 的百分比，写入接收已映射的百分比，避免重复映射。为设备调用设置超时并在 Drop 中释放句柄。审核之后重新编译，并在目标型号配置中使用 `backend=custom`。未编译相应驱动时此选项不可用。
+
+## 应用内更新
+
+**v0.3.0 起支持直接下载和安装正式版。** 从旧版首次升级时，请先按[安装与升级](#安装与升级)中的步骤替换 EXE。
+
+| 浅色模式 | 深色模式 |
+| --- | --- |
+| ![浅色关于页](docs/light-about.png) | ![深色关于页](docs/dark-about.png) |
+
+1. 点击齿轮，进入 **关于 → 检查更新**。仅在主动检查时查询 GitHub 最新正式版。
+2. 发现新版本后，点击 **更新并重启**。程序会在后台下载并显示进度。可以关闭设置窗口，请保持 SwiftPane 在托盘运行。
+3. 校验通过后，程序在原目录替换 EXE 并重启到托盘。再次打开「关于」即可核对版本，配置文件不受影响。
+
+下载或校验失败时保留当前程序。替换失败或新版启动后立即退出时，程序会尝试回滚。旧版备份与 EXE 位于同一目录，文件名形如 `SwiftPane.0.3.0.1234.bak`，确认新版正常后可删除。
+
+<details>
+<summary>发布格式和完整性校验</summary>
+
+更新器通过 HTTPS 读取本仓库最新正式版。标签使用 `v主版本.次版本.修订号`，附件需包含 `SwiftPane.exe` 和 `SwiftPane.exe.sha256`。校验文件为一行 SHA-256 十六进制值、两个空格和文件名。更新器校验文件哈希与 x64 可执行文件头。哈希用于完整性检查，不能替代独立的发布者签名。
+
+</details>
 
 ## 资源占用
 

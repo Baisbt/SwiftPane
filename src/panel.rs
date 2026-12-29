@@ -192,6 +192,7 @@ impl Item {
 
 #[derive(Default)]
 pub struct Panel {
+    pub update: crate::update::Status,
     pub curve: Curve,
     pub(crate) mute_frames: std::collections::HashMap<u64, (f32, std::time::Instant)>,
     pub page: Page,

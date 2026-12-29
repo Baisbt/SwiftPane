@@ -227,6 +227,7 @@ pub(super) fn show_settings(host: HWND) -> Result<()> {
                 hwnd,
                 canvas: Some(canvas),
                 transition: None,
+
                 view: View {
                     origin,
                     tab: if matches!(origin, Page::Mixer | Page::Outputs) {
@@ -246,6 +247,43 @@ pub(super) fn show_settings(host: HWND) -> Result<()> {
     Ok(())
 }
 
+fn open_site(hwnd: HWND, url: &str) {
+    let result = unsafe {
+        ShellExecuteW(
+            Some(hwnd),
+            w!("open"),
+            &HSTRING::from(url),
+            None,
+            None,
+            SW_SHOWNORMAL,
+        )
+    };
+    if result.0 as isize <= 32 {
+        app(|a| a.panel.notice = Some("无法打开浏览器"));
+    }
+}
+
+fn check_version(host: HWND) {
+    use crate::update::{self, Status};
+    app(|a| {
+        if a.update_rx.is_some() {
+            return;
+        }
+        let tag = match &a.panel.update {
+            Status::New(v) => Some(v.clone()),
+            _ => None,
+        };
+        let downloading = tag.is_some();
+        a.update_rx = update::start(host, tag);
+        a.panel.update = if a.update_rx.is_none() {
+            Status::Failed("无法启动更新任务")
+        } else if downloading {
+            Status::Downloading(0)
+        } else {
+            Status::Checking
+        };
+    });
+}
 fn invoke(hwnd: HWND, action: Action) {
     let Some((host, origin)) = app(|a| {
         let s = a.settings.as_ref()?;
@@ -258,6 +296,9 @@ fn invoke(hwnd: HWND, action: Action) {
         return;
     };
     match action {
+        Action::CheckUpdate => check_version(host),
+        Action::Repository => open_site(hwnd, crate::update::REPO),
+        Action::Releases => open_site(hwnd, crate::update::RELEASES),
         Action::Tab(index) => {
             if app(|a| a.settings.as_ref().is_some_and(|s| s.view.tab == index)) {
                 return;
