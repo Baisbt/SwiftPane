@@ -1,3 +1,4 @@
+pub(crate) mod preferences;
 mod subpages;
 use crate::panel::{Item::*, LEFT, MEDIA_CARD, Page, Panel, RIGHT, Rect, SLIDERS_CARD};
 use windows::{
@@ -119,6 +120,18 @@ impl Canvas {
                 .FillRoundedRectangle(&r.rounded(radius), &self.brush);
         }
     }
+    fn surface(&self, r: Rect, c: &crate::theme::Palette) {
+        self.fill(r, 16., c.card);
+        self.outline(r.inset(0.5), 15.5, c.edge);
+    }
+
+    fn thumb(&self, x: f32, y: f32, ink: u32, hot: bool, c: &crate::theme::Palette) {
+        let size = if hot { 9. } else { 8. };
+        self.dot(x, y + 1., size + 1., c.track);
+        self.dot(x, y, size, 0xFFFFFF);
+        self.dot(x, y, if hot { 4. } else { 5. }, ink);
+    }
+
     fn outline(&self, r: Rect, radius: f32, c: u32) {
         unsafe {
             self.brush.SetColor(&color(c));
@@ -158,6 +171,8 @@ impl Canvas {
             self.target.BindDC(dc, rect)?;
             self.target.SetDpi(scale * 96., scale * 96.);
             self.target.BeginDraw();
+            self.target
+                .SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
             self.target
                 .Clear(Some(&color(p.theme.palette().background)));
         }
@@ -229,6 +244,41 @@ impl Canvas {
         self.label(Settings.bounds(), "\u{e713}", &self.icon, palette.text);
     }
 
+    fn draw_art(&self, pixels: &[u8], dest: Rect, opacity: f32) -> bool {
+        use crate::media::SIDE;
+        if pixels.len() != (SIDE * SIDE * 4) as usize {
+            return false;
+        }
+        unsafe {
+            let Ok(bitmap) = self.target.CreateBitmap(
+                D2D_SIZE_U {
+                    width: SIDE,
+                    height: SIDE,
+                },
+                Some(pixels.as_ptr().cast()),
+                SIDE * 4,
+                &D2D1_BITMAP_PROPERTIES {
+                    pixelFormat: D2D1_PIXEL_FORMAT {
+                        format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                        alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                    },
+                    dpiX: 96.,
+                    dpiY: 96.,
+                },
+            ) else {
+                return false;
+            };
+            self.target.DrawBitmap(
+                &bitmap,
+                Some(&dest.native()),
+                opacity,
+                D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                None,
+            );
+        }
+        true
+    }
+
     fn content(&self, p: &Panel) {
         let palette = p.theme.palette();
         let hot = |i| p.hover == Some(i) || p.pressed == Some(i);
@@ -244,7 +294,7 @@ impl Canvas {
             &self.header,
             palette.text,
         );
-        for i in [Settings, Appearance, Power, Previous, Next, Mute, Display] {
+        for i in [Settings, Appearance, Power] {
             if hot(i) {
                 self.fill(i.bounds(), 9., palette.hover);
             }
@@ -281,20 +331,45 @@ impl Canvas {
         }
         self.header_actions(p);
 
-        self.fill(MEDIA_CARD, 15., palette.media);
+        self.surface(MEDIA_CARD, palette);
+        for button in [Previous, Next] {
+            if hot(button) {
+                self.dot(
+                    button.bounds().0 + 18.,
+                    MEDIA_CARD.center_y(),
+                    16.,
+                    palette.hover,
+                );
+            }
+        }
+        if hot(OpenTrack) && p.enabled(OpenTrack) {
+            self.fill(OpenTrack.bounds().inset(2.), 13., palette.hover);
+        }
         let media_y = MEDIA_CARD.center_y();
-        self.fill(Rect(32., media_y - 26., 52., 52.), 13., palette.artwork);
+
         let track = p.state.track.as_ref();
-        for (i, h) in [8., 18., 12., 29., 20., 10., 15.].into_iter().enumerate() {
-            self.fill(
-                Rect(41.5 + i as f32 * 5., media_y - h / 2., 3., h),
-                1.5,
-                if track.is_some() {
-                    palette.accent
-                } else {
-                    palette.secondary
-                },
-            );
+        let dest = Rect(32., media_y - 26., 52., 52.);
+        let alpha = if let Some((start, previous)) = &p.art_transition {
+            let t = (start.elapsed().as_secs_f32() / 0.2).min(1.);
+            if let Some(previous) = previous {
+                self.draw_art(previous, dest, 1. - t);
+            }
+            t
+        } else {
+            1.
+        };
+        if !track
+            .and_then(|t| t.art.as_ref())
+            .is_some_and(|art| self.draw_art(art, dest, alpha))
+        {
+            self.fill(dest, 13., palette.artwork);
+            for (i, h) in [7., 15., 23., 13., 29., 18., 9.].into_iter().enumerate() {
+                self.fill(
+                    Rect(41.5 + i as f32 * 5., media_y - h / 2., 3., h),
+                    1.5,
+                    palette.accent,
+                );
+            }
         }
         let title = track.map_or("暂无播放", |t| t.title.as_str());
         let artist = track.map_or("媒体控制", |t| {
@@ -363,35 +438,49 @@ impl Canvas {
             (Sound, "\u{e767}", "声音"),
         ] {
             let r = item.bounds();
+            let ink = if hot(item) {
+                palette.accent
+            } else {
+                palette.text
+            };
             self.fill(
                 r,
-                13.,
+                15.,
                 if hot(item) {
                     palette.hover
                 } else {
                     palette.card
                 },
             );
-            self.label(
-                Rect(r.0 + 6., r.1, 30., r.3),
-                icon,
-                &self.icon,
-                palette.accent,
+            self.outline(
+                r.inset(0.5),
+                14.5,
+                if p.pressed == Some(item) {
+                    palette.accent
+                } else {
+                    palette.edge
+                },
             );
+            self.label(Rect(r.0 + 8., r.1, 32., r.3), icon, &self.icon, ink);
             self.label(
-                Rect(r.0 + 38., r.1, 49., r.3),
+                Rect(r.0 + 42., r.1, 50., r.3),
                 text,
                 &self.body,
                 palette.text,
             );
             self.label(
-                Rect(r.0 + 85., r.1, 18., r.3),
+                Rect(r.0 + 89., r.1, 14., r.3),
                 "\u{e76c}",
                 &self.small,
                 palette.secondary,
             );
         }
-        self.fill(SLIDERS_CARD, 15., palette.card);
+        self.surface(SLIDERS_CARD, palette);
+        for item in [Mute, Display] {
+            if hot(item) {
+                self.fill(item.bounds(), 10., palette.hover);
+            }
+        }
         self.fill(
             Rect(36., SLIDERS_CARD.center_y(), 310., 1.),
             0.,
@@ -407,7 +496,7 @@ impl Canvas {
             if muted { "\u{e74f}" } else { "\u{e767}" },
             &self.icon,
             if audio.is_some() {
-                palette.text
+                palette.accent
             } else {
                 palette.disabled
             },
@@ -427,16 +516,26 @@ impl Canvas {
             &self.small,
             palette.secondary,
         );
-        self.label(Display.bounds(), "\u{e706}", &self.icon, palette.text);
+        let brightness = p.brightness();
+        let color = if brightness.is_some() {
+            palette.accent
+        } else {
+            palette.disabled
+        };
+        self.label(Display.bounds(), "\u{e706}", &self.icon, color);
         self.label(
             Rect(65., Display.bounds().1, 200., 34.),
             "屏幕亮度",
             &self.body,
-            palette.text,
+            if brightness.is_some() {
+                palette.text
+            } else {
+                color
+            },
         );
         for (item, level) in [
             (Volume, audio.map(|s| s.position(p.curve))),
-            (Brightness, p.state.brightness),
+            (Brightness, brightness),
         ] {
             let y = item.bounds().center_y();
             let label_y = if item == Volume {
@@ -463,13 +562,11 @@ impl Canvas {
                 );
                 let x = LEFT + (RIGHT - LEFT) * n as f32 / 100.;
                 self.fill(Rect(LEFT - 3., y - 3., x - LEFT + 4., 6.), 3., c);
-                self.dot(x, y, 9., palette.card);
-                self.dot(x, y, 7., 0xFFFFFF);
-                if p.theme == crate::theme::Theme::Dark {
-                    self.dot(x, y, 5.5, palette.card);
-                }
-                self.dot(x, y, if hot(item) { 5. } else { 4. }, c);
+                self.thumb(x, y, c, hot(item), palette);
             } else {
+                if item == Brightness {
+                    self.dot(LEFT, y, 7., palette.disabled);
+                }
                 self.label(
                     Rect(if item == Volume { 280. } else { 306. }, label_y, 46., 34.),
                     "不可用",

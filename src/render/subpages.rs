@@ -1,7 +1,8 @@
 use super::*;
+
 use crate::panel::{APPS_CARD, DEVICES_CARD, Item, MIX_LEFT, MIXER_CARD, RADIO_CARD};
 
-fn blend(a: u32, b: u32, t: f32) -> u32 {
+pub(super) fn blend(a: u32, b: u32, t: f32) -> u32 {
     let channel = |n: u32| {
         let x = ((a >> n) & 255) as f32;
         let y = ((b >> n) & 255) as f32;
@@ -43,126 +44,28 @@ impl Canvas {
                 c.secondary,
             );
         }
-        if p.page == Page::Preferences {
-            for rect in [Rect(18., 66., 346., 104.), Rect(18., 180., 346., 208.)] {
-                self.fill(rect, 13., c.card);
-            }
-            let dark = p.theme == crate::theme::Theme::Dark;
-            for (index, (glyph, title, detail, on)) in [
-                (
-                    "\u{e790}",
-                    "深色主题",
-                    if dark { "黑白灰" } else { "蓝白浅色" },
-                    dark,
-                ),
-                (
-                    "\u{e767}",
-                    "托盘左键打开合成器",
-                    "中键始终打开音量合成器",
-                    p.mixer_default,
-                ),
-                (
-                    "\u{e7f4}",
-                    "接管任务栏快捷设置",
-                    "点击网络、音量或电池打开 SwiftPane",
-                    p.takeover[0],
-                ),
-                (
-                    "\u{e765}",
-                    "接管 Win + A",
-                    "使用系统快捷键打开 SwiftPane",
-                    p.takeover[1],
-                ),
-                (
-                    "\u{e767}",
-                    "接管 Win + Alt + V",
-                    "打开或收起音量合成器",
-                    p.takeover[2],
-                ),
-                (
-                    "\u{e7e8}",
-                    "开机自启",
-                    if p.startup.is_some() {
-                        "登录 Windows 后在托盘运行"
-                    } else {
-                        "启动项不可用或与其他路径冲突"
-                    },
-                    p.startup.unwrap_or(false),
-                ),
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                let i = OptionRow(index as u8);
-                let r = i.bounds();
-                let y = r.center_y();
-                if index != 0 && index != 2 {
-                    self.fill(Rect(64., r.1, 282., 1.), 0., c.divider);
-                }
-                if hot(i) {
-                    self.fill(r.inset(2.), 10., c.hover);
-                }
-                self.label(Rect(26., r.1, 34., r.3), glyph, &self.icon, c.accent);
-                self.label(Rect(66., y - 23., 230., 24.), title, &self.body, c.text);
-                self.label(
-                    Rect(66., y + 1., 232., 21.),
-                    detail,
-                    &self.subtitle,
-                    c.secondary,
-                );
-                self.fill(
-                    Rect(306., y - 11., 40., 22.),
-                    11.,
-                    if on { c.accent } else { c.track },
-                );
-                self.dot(
-                    if on { 335. } else { 317. },
-                    y,
-                    8.,
-                    if on { c.on_accent } else { c.secondary },
-                );
-            }
-            self.fill(
-                CurveMode.bounds(),
-                10.,
-                if hot(CurveMode) { c.hover } else { c.card },
-            );
-            self.label(
-                CurveMode.bounds(),
-                &format!("音量曲线 · {}  ↻", p.curve.name()),
-                &self.center,
-                c.accent,
-            );
-            if hot(SystemLink) {
-                self.fill(SystemLink.bounds(), 9., c.hover);
-            }
-            let link = match p.origin {
-                Page::Bluetooth => "Windows 蓝牙设置",
-                Page::Wifi => "Windows WLAN 设置",
-                Page::Mixer | Page::Outputs => "Windows 声音设置",
-                _ => "Windows 设置",
-            };
-            self.label(Rect(198., 396., 140., 36.), link, &self.center, c.secondary);
-            self.label(
-                Rect(334., 396., 30., 36.),
-                "\u{e8a7}",
-                &self.icon,
-                c.secondary,
-            );
-            return;
-        }
+
         self.header_actions(p);
 
         if p.page == Page::Mixer {
             self.mixer(p);
             return;
         }
-        self.fill(RADIO_CARD, 13., c.card);
-        self.fill(DEVICES_CARD, 13., c.card);
+        self.surface(RADIO_CARD, c);
+        self.surface(DEVICES_CARD, c);
         let empty = |s: &str| self.label(DEVICES_CARD, s, &self.center, c.secondary);
         let status = |message: &str| {
             self.label(
-                Rect(34., RADIO_CARD.1, 210., RADIO_CARD.3),
+                Rect(
+                    34.,
+                    RADIO_CARD.1,
+                    if p.page == Page::Bluetooth {
+                        132.
+                    } else {
+                        210.
+                    },
+                    RADIO_CARD.3,
+                ),
                 message,
                 &self.body,
                 c.text,
@@ -188,6 +91,42 @@ impl Canvas {
                 if enabled { c.on_accent } else { c.secondary },
             );
         };
+        let animation = p.link_animation();
+        let draw_link = |id: u64, y: f32| {
+            let Some((_, t)) = animation.filter(|(target, _)| *target == id) else {
+                return false;
+            };
+            let pulse = (t * 4.8).sin();
+            self.fill(
+                Rect(24., y, 334., 52.),
+                9.,
+                blend(c.card, c.accent, 0.10 + 0.04 * pulse),
+            );
+            for i in 0..12 {
+                let f = i as f32 / 12.;
+                let angle = (t * 1.2 + f) * std::f32::consts::TAU;
+                self.dot(
+                    43. + 10. * angle.cos(),
+                    y + 26. + 10. * angle.sin(),
+                    1.2 + f,
+                    blend(c.card, c.accent, 0.25 + 0.75 * f),
+                );
+            }
+            let travel = 0.5 - 0.5 * (t * 3.6).cos();
+            self.fill(Rect(65., y + 48., 275., 3.), 1.5, c.track);
+            self.fill(Rect(65. + 201. * travel, y + 48., 74., 3.), 1.5, c.accent);
+            true
+        };
+        let action_button = |x: f32, y: f32, width: f32, text: &str, ink: u32, hovered: bool| {
+            let r = Rect(x, y + 12., width, 28.);
+            self.fill(
+                r,
+                10.,
+                blend(c.card, ink, if hovered { 0.22 } else { 0.10 }),
+            );
+            self.outline(r.inset(0.5), 9.5, blend(c.card, ink, 0.23));
+            self.label(r, text, &self.center, ink);
+        };
         let row = |i: Item, icon: &str, name: &str, detail: &str, action: &str, active: bool| {
             let r = i.bounds();
             let y = r.1;
@@ -195,7 +134,10 @@ impl Canvas {
                 self.fill(r, 9., c.hover);
             }
             let fg = if active { c.accent } else { c.secondary };
-            self.label(Rect(26., y, 34., r.3), icon, &self.icon, fg);
+            if !matches!(i, LinkWifi(id, _) if draw_link(id, y)) {
+                self.dot(43., y + r.3 / 2., 16., blend(c.card, fg, 0.12));
+                self.label(Rect(26., y, 34., r.3), icon, &self.icon, fg);
+            }
             let w = if action.is_empty() { 280. } else { 210. };
             if detail.is_empty() {
                 self.label(Rect(66., y, w, r.3), name, &self.body, c.text);
@@ -208,7 +150,9 @@ impl Canvas {
                     c.secondary,
                 );
             }
-            if !action.is_empty() {
+            if !action.is_empty() && matches!(i, LinkWifi(..)) {
+                action_button(294., y, 54., action, c.accent, hot(i));
+            } else if !action.is_empty() {
                 self.label(
                     Rect(282., y, 61., r.3),
                     action,
@@ -243,6 +187,12 @@ impl Canvas {
                 }
             }
             Page::Bluetooth => {
+                self.fill(
+                    ManageBlocked.bounds().inset(4.),
+                    10.,
+                    if hot(ManageBlocked) { c.hover } else { c.card },
+                );
+                self.label(ManageBlocked.bounds(), "黑名单", &self.center, c.accent);
                 let Some(b) = &p.state.bluetooth else {
                     status("蓝牙设备");
                     empty(if p.state.bluetooth_ready {
@@ -254,9 +204,9 @@ impl Canvas {
                 };
                 status(if b.enabled {
                     if b.scanning {
-                        "蓝牙已开启   ·   扫描中…"
+                        "蓝牙 · 扫描中…"
                     } else {
-                        "蓝牙已开启   ·   扫描暂停"
+                        "蓝牙 · 扫描暂停"
                     }
                 } else {
                     "蓝牙已关闭"
@@ -281,19 +231,47 @@ impl Canvas {
                     let link = LinkBluetooth(d.id, index);
                     let pair = Pair(d.id, index, d.nearby);
                     let y = pair.bounds().1;
-                    for i in [link, pair] {
-                        if hot(i) {
-                            self.fill(i.bounds(), 9., c.hover);
-                        }
+                    if !d.nearby && (hot(link) || hot(pair)) {
+                        let item = if hot(link) { link } else { pair };
+                        self.fill(item.bounds().inset(1.), 9., c.hover);
                     }
-                    self.label(Rect(26., y, 34., 52.), "\u{e702}", &self.icon, c.accent);
+                    let moving = draw_link(d.id, y);
+                    if !moving {
+                        let ink = if p.blocked.contains(d.address) {
+                            c.warning
+                        } else if d.connected {
+                            c.accent
+                        } else {
+                            c.secondary
+                        };
+                        self.dot(43., y + 26., 16., blend(c.card, ink, 0.13));
+                        self.label(Rect(26., y, 34., 52.), "\u{e702}", &self.icon, ink);
+                    }
                     self.label(
-                        Rect(65., y + 4., if d.can_connect { 170. } else { 222. }, 22.),
+                        Rect(
+                            65.,
+                            y + 4.,
+                            if d.can_connect || d.nearby {
+                                170.
+                            } else {
+                                222.
+                            },
+                            22.,
+                        ),
                         &d.name,
                         &self.body,
                         c.text,
                     );
-                    let mut detail = if d.nearby {
+                    let blocked = p.blocked.contains(d.address);
+                    let mut detail = if blocked {
+                        if p.blocked.active(d.address) {
+                            "已拉黑"
+                        } else {
+                            "拦截未启用"
+                        }
+                    } else if moving {
+                        p.notice.unwrap_or_default()
+                    } else if d.nearby {
                         "附近设备"
                     } else if d.connected {
                         "已连接"
@@ -305,24 +283,49 @@ impl Canvas {
                         detail.push_str(&format!("  ·  {n}%"));
                     }
                     self.label(
-                        Rect(65., y + 27., 190., 20.),
+                        Rect(65., y + 27., 172., 20.),
                         &detail,
                         &self.subtitle,
                         c.secondary,
                     );
-                    if d.can_connect {
-                        self.label(
-                            Rect(240., y, 52., 52.),
+                    if d.nearby {
+                        if !blocked {
+                            action_button(241., y, 50., "配对", c.accent, hot(pair));
+                        }
+                        let block = d.address.map(|mac| BlockDevice(mac, index, blocked));
+                        action_button(
+                            298.,
+                            y,
+                            50.,
+                            if blocked { "解除" } else { "拉黑" },
+                            if block.is_none() {
+                                c.disabled
+                            } else if blocked {
+                                c.accent
+                            } else {
+                                c.warning
+                            },
+                            block.is_some_and(hot),
+                        );
+                        continue;
+                    }
+                    if d.can_connect && !moving {
+                        action_button(
+                            241.,
+                            y,
+                            50.,
                             if d.connected { "断开" } else { "连接" },
-                            &self.center,
                             c.accent,
+                            hot(link),
                         );
                     }
-                    self.label(
-                        pair.bounds(),
-                        if d.nearby { "配对" } else { "移除" },
-                        &self.center,
-                        if d.nearby { c.accent } else { c.secondary },
+                    action_button(
+                        298.,
+                        y,
+                        50.,
+                        "移除",
+                        if hot(pair) { c.warning } else { c.secondary },
+                        hot(pair),
                     );
                 }
             }
@@ -367,7 +370,10 @@ impl Canvas {
                     } else {
                         ""
                     };
-                    let kind = if n.connected {
+                    let moving = animation.is_some_and(|(id, _)| id == n.id);
+                    let kind = if moving {
+                        p.notice.unwrap_or_default()
+                    } else if n.connected {
                         "已连接"
                     } else if n.saved {
                         "已保存"
@@ -381,7 +387,7 @@ impl Canvas {
                         "\u{e701}",
                         &n.name,
                         &format!("{}%  ·  {kind}", n.signal),
-                        action,
+                        if moving { "" } else { action },
                         n.connected,
                     );
                 }
@@ -393,8 +399,8 @@ impl Canvas {
     fn mixer(&self, p: &Panel) {
         let c = p.theme.palette();
         let hot = |i| p.hover == Some(i) || p.pressed == Some(i);
-        self.fill(MIXER_CARD, 13., c.card);
-        self.fill(APPS_CARD, 13., c.card);
+        self.surface(MIXER_CARD, c);
+        self.surface(APPS_CARD, c);
         for i in [Outputs, MasterMute] {
             if hot(i) {
                 self.fill(i.bounds(), 8., c.hover);
@@ -477,10 +483,7 @@ impl Canvas {
                     }
                 }
             }
-            let width = if hot(item) { 13. } else { 11. };
-            let knob = Rect(x - width / 2., y - 8., width, 16.);
-            self.fill(knob, 3., c.card);
-            self.outline(knob, 3., if hot(item) { c.accent } else { c.secondary });
+            self.thumb(x, y, color, hot(item), c);
             self.label(
                 Rect(right + 8., y - 14., 348. - right - 8., 28.),
                 &level.to_string(),

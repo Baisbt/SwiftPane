@@ -30,7 +30,7 @@ pub const MIX_RIGHT: f32 = 300.;
 pub enum Page {
     #[default]
     Home,
-    Preferences,
+
     Mixer,
     Outputs,
     Bluetooth,
@@ -48,7 +48,6 @@ impl Page {
     pub fn title(self) -> &'static str {
         match self {
             Page::Home => "快捷设置",
-            Page::Preferences => "应用设置",
             Page::Mixer => "音量合成器",
             Page::Outputs => "输出设备",
             Page::Bluetooth => "蓝牙",
@@ -66,10 +65,19 @@ pub enum Item {
     Appearance,
     Settings,
     OptionRow(u8),
-    CurveMode,
+
+    ProfilePrev,
+    ProfileNext,
+    ProfileEdit,
+    ProfileGuide,
+    ProfileFolder,
+    ProfileNew,
+    ProfileReload,
+
     SystemLink,
     Previous,
     Play,
+    OpenTrack,
     Next,
     Wifi,
     Bluetooth,
@@ -90,15 +98,17 @@ pub enum Item {
     ChooseOutput(u64, usize),
     Radio,
     Scan,
+    ManageBlocked,
+    BlockDevice(u64, usize, bool),
     LinkBluetooth(u64, usize),
     Pair(u64, usize, bool),
     LinkWifi(u64, usize),
 }
 use Item::*;
 
-pub const ITEMS: [Item; 14] = [
-    Power, Appearance, Settings, Previous, Play, Next, Wifi, Bluetooth, Sound, Mute, OpenMixer,
-    Volume, Display, Brightness,
+pub const ITEMS: [Item; 15] = [
+    Power, Appearance, Settings, OpenTrack, Previous, Play, Next, Wifi, Bluetooth, Sound, Mute,
+    OpenMixer, Volume, Display, Brightness,
 ];
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -116,7 +126,7 @@ impl Rect {
             self.3 - amount * 2.,
         )
     }
-    fn contains(self, x: f32, y: f32) -> bool {
+    pub(crate) fn contains(self, x: f32, y: f32) -> bool {
         x >= self.0 && x < self.0 + self.2 && y >= self.1 && y < self.1 + self.3
     }
 }
@@ -125,14 +135,8 @@ impl Item {
     pub fn bounds(self) -> Rect {
         match self {
             OpenMixer => Rect(62., 269., 290., 34.),
-            OptionRow(i) => Rect(
-                18.,
-                66. + i as f32 * 52. + if i >= 2 { 10. } else { 0. },
-                346.,
-                52.,
-            ),
-            CurveMode => Rect(18., 396., 178., 36.),
-            SystemLink => Rect(198., 396., 166., 36.),
+            OptionRow(_) | ProfilePrev | ProfileNext | ProfileEdit | ProfileGuide
+            | ProfileFolder | ProfileNew | ProfileReload | SystemLink => Rect(0., 0., 0., 0.),
             Back => Rect(15., 14., 38., 38.),
             PageUp => Rect(175., 14., 30., 38.),
             PageDown => Rect(245., 14., 30., 38.),
@@ -142,9 +146,13 @@ impl Item {
             AppMute(_, row) => Rect(25., APPS_CARD.1 + 11. + row as f32 * APP_ROW, 36., 50.),
             AppVolume(_, row) => Rect(62., APPS_CARD.1 + 34. + row as f32 * APP_ROW, 252., 28.),
             Radio => Rect(292., 79., 60., 40.),
+            ManageBlocked => Rect(166., 79., 78., 40.),
             Scan => Rect(246., 79., 40., 40.),
             LinkBluetooth(_, row) => Rect(24., DEVICES_CARD.1 + 7. + row as f32 * 54., 269., 52.),
-            Pair(_, row, _) => Rect(294., DEVICES_CARD.1 + 7. + row as f32 * 54., 62., 52.),
+            Pair(_, row, true) => Rect(238., DEVICES_CARD.1 + 7. + row as f32 * 54., 55., 52.),
+            BlockDevice(_, row, _) | Pair(_, row, false) => {
+                Rect(294., DEVICES_CARD.1 + 7. + row as f32 * 54., 62., 52.)
+            }
             ChooseOutput(_, row) | LinkWifi(_, row) => {
                 Rect(24., DEVICES_CARD.1 + 7. + row as f32 * 54., 334., 52.)
             }
@@ -152,6 +160,7 @@ impl Item {
             Appearance => Rect(286., 14., 36., 38.),
             Settings => Rect(328., 14., 36., 38.),
             Previous => Rect(232., MEDIA_CARD.center_y() - 21., 36., 42.),
+            OpenTrack => Rect(24., MEDIA_CARD.1 + 6., 208., MEDIA_CARD.3 - 12.),
             Play => Rect(271., MEDIA_CARD.center_y() - 21., 42., 42.),
             Next => Rect(316., MEDIA_CARD.center_y() - 21., 36., 42.),
             Wifi => Rect(18., 180., 110., 64.),
@@ -167,7 +176,6 @@ impl Item {
         Some(match self {
             Power => "ms-settings:powersleep",
             SystemLink => match page {
-                Page::Preferences => "ms-settings:",
                 Page::Home => "ms-settings:",
                 Page::Mixer | Page::Outputs => "ms-settings:sound",
                 Page::Bluetooth => "ms-settings:bluetooth",
@@ -187,12 +195,17 @@ pub struct Panel {
     pub curve: Curve,
     pub(crate) mute_frames: std::collections::HashMap<u64, (f32, std::time::Instant)>,
     pub page: Page,
-    pub origin: Page,
+
     pub mixer_default: bool,
     pub takeover: [bool; 3],
-    pub startup: Option<bool>,
+    pub blocked: crate::blocklist::Blocklist,
+    pub startup: Option<crate::integration::Startup>,
     pub offset: usize,
     pub scroll: f32,
+    pub art_transition: Option<(std::time::Instant, Option<crate::media::Art>)>,
+    pub library: crate::profiles::Library,
+    pub display_instance: Option<String>,
+    pub follow_system: bool,
     pub theme: crate::theme::Theme,
     pub state: State,
     pub hover: Option<Item>,
@@ -200,9 +213,27 @@ pub struct Panel {
     pub focus: Option<Item>,
     pub notice: Option<&'static str>,
     pub pending: Option<Change>,
+    pub link_started: Option<std::time::Instant>,
 }
 
 impl Panel {
+    pub fn fading(&self) -> bool {
+        self.page == Page::Home
+            && self
+                .art_transition
+                .as_ref()
+                .is_some_and(|(start, _)| start.elapsed().as_millis() < 200)
+    }
+
+    pub fn link_animation(&self) -> Option<(u64, f32)> {
+        let id = match (self.page, self.pending) {
+            (Page::Wifi, Some(Change::WifiLink(id, _)))
+            | (Page::Bluetooth, Some(Change::BluetoothLink(id, _))) => id,
+            _ => return None,
+        };
+        Some((id, self.link_started?.elapsed().as_secs_f32()))
+    }
+
     pub fn animate_mutes(&mut self, now: std::time::Instant) -> bool {
         let Some(m) = self.state.mix.as_ref().filter(|_| self.page == Page::Mixer) else {
             self.mute_frames.clear();
@@ -233,9 +264,6 @@ impl Panel {
         t * t * (3. - 2. * t)
     }
     pub fn navigate(&mut self, page: Page) {
-        if page == Page::Preferences && self.page != page {
-            self.origin = self.page;
-        }
         self.mute_frames.clear();
         self.page = page;
         self.offset = 0;
@@ -286,7 +314,7 @@ impl Panel {
     }
     pub fn len(&self) -> usize {
         match self.page {
-            Page::Home | Page::Preferences => 0,
+            Page::Home => 0,
             Page::Mixer => self.state.mix.as_ref().map_or(0, |m| m.sessions.len()),
             Page::Outputs => self.state.mix.as_ref().map_or(0, |m| m.devices.len()),
             Page::Bluetooth => self
@@ -352,9 +380,7 @@ impl Panel {
         if self.pages() > 1 && self.notice.is_none() {
             items.extend([PageUp, PageDown]);
         }
-        if self.page != Page::Preferences {
-            items.extend([Appearance, Settings]);
-        }
+        items.extend([Appearance, Settings]);
         match self.page {
             Page::Mixer => {
                 items.extend([Outputs, MasterMute, MasterVolume]);
@@ -372,6 +398,7 @@ impl Panel {
                 }
             }
             Page::Bluetooth => {
+                items.push(ManageBlocked);
                 if let Some(b) = &self.state.bluetooth {
                     if b.can_toggle {
                         items.push(Radio);
@@ -379,8 +406,18 @@ impl Panel {
                     if b.enabled {
                         items.push(Scan);
                         for (row, d) in b.devices.iter().skip(self.offset).take(5).enumerate() {
-                            items.push(Pair(d.id, row, d.nearby));
-                            if d.can_connect {
+                            if !d.nearby || !self.blocked.contains(d.address) {
+                                items.push(Pair(d.id, row, d.nearby));
+                            }
+                            if d.nearby {
+                                if let Some(mac) = d.address {
+                                    items.push(BlockDevice(
+                                        mac,
+                                        row,
+                                        self.blocked.contains(d.address),
+                                    ));
+                                }
+                            } else if d.can_connect {
                                 items.push(LinkBluetooth(d.id, row));
                             }
                         }
@@ -402,21 +439,37 @@ impl Panel {
                     }
                 }
             }
-            Page::Preferences => {
-                items.extend((0..6).map(OptionRow));
-                items.extend([CurveMode, SystemLink]);
-            }
             Page::Home => {}
         }
         items
     }
+    pub fn brightness(&self) -> Option<u8> {
+        if self.display_instance != self.state.brightness_source {
+            return None;
+        }
+        self.state.brightness
+    }
+
     pub fn enabled(&self, item: Item) -> bool {
         match item {
+            OpenTrack => self
+                .state
+                .track
+                .as_ref()
+                .is_some_and(|t| !t.source.is_empty()),
             Play | Previous | Next => self.state.track.is_some(),
             Mute | Volume | MasterMute | MasterVolume => self.state.audio.is_some(),
+            ProfilePrev => self.library.index > 0,
+            ProfileNext => self.library.index + 1 < self.library.entries.len(),
+            ProfileEdit => !self.library.entries.is_empty(),
+            ProfileNew => self
+                .display_instance
+                .as_deref()
+                .and_then(crate::profiles::model)
+                .is_some(),
             PageUp => self.offset > 0,
             PageDown => self.page_no() + 1 < self.pages(),
-            Brightness => self.state.brightness.is_some(),
+            Brightness => self.brightness().is_some(),
             _ => true,
         }
     }
@@ -518,7 +571,7 @@ impl Panel {
                     .find(|s| s.id == id)?
                     .level,
             ),
-            Brightness | Display => self.state.brightness?,
+            Brightness | Display => self.brightness()?,
             _ => return None,
         };
         self.set(item, (i32::from(level) + delta).clamp(0, 100) as u8)
@@ -573,7 +626,7 @@ impl Panel {
                 Some(Change::Volume(n, mode))
             }
             Brightness | Display => {
-                if self.state.brightness? == n {
+                if self.brightness()? == n {
                     return None;
                 }
                 self.state.brightness = Some(n);
@@ -631,17 +684,23 @@ mod tests {
         assert_eq!(Page::Mixer.back(), Page::Home);
     }
     #[test]
-    fn settings_rows_and_return_page() {
+    fn settings_links_keep_context() {
+        assert_eq!(SystemLink.uri(Page::Outputs), Some("ms-settings:sound"));
+        assert_eq!(SystemLink.uri(Page::Wifi), Some("ms-settings:network-wifi"));
+    }
+    #[test]
+    fn external_display_cannot_adjust_internal_brightness() {
         let mut p = Panel::default();
-        p.navigate(Page::Outputs);
-        p.navigate(Page::Preferences);
-        assert_eq!(p.origin, Page::Outputs);
-        assert_eq!(SystemLink.uri(p.origin), Some("ms-settings:sound"));
-        for i in 0..6 {
-            let r = OptionRow(i).bounds();
-            assert_eq!(p.hit(323., r.center_y()), Some(OptionRow(i)));
-        }
-        assert_eq!(p.hit(200., 410.), Some(SystemLink));
+        p.state.brightness = Some(70);
+        p.state.brightness_source = Some("internal".into());
+        p.display_instance = Some("external".into());
+        assert!(!p.enabled(Brightness));
+        assert_eq!(p.drag(Brightness, 100.), None);
+        assert_eq!(p.step(Display, -5), None);
+        assert_eq!(p.step(Brightness, 5), None);
+        assert_eq!(p.state.brightness, Some(70));
+        p.display_instance = Some("internal".into());
+        assert!(p.enabled(Brightness));
     }
     #[test]
     fn slider_clamps_and_skips_repeats() {
@@ -727,6 +786,7 @@ impl Curve {
             Self::Log => "对数音量",
         }
     }
+    #[cfg(test)]
     pub fn next(self) -> Self {
         match self {
             Self::System => Self::Perceptual,

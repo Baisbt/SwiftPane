@@ -1,3 +1,4 @@
+mod settings;
 use crate::{
     devices::{self, Change, Devices},
     panel::{HEIGHT, Item, Page, Panel, WIDTH},
@@ -27,6 +28,10 @@ const CLASS: PCWSTR = w!("SwiftPane.Rust.Panel.1");
 const WATCH_FOCUS: usize = 3;
 const REFRESH: usize = 1;
 const TRAY_RETRY: usize = 2;
+const IDLE_RELEASE: usize = 4;
+const MEDIA_RETRY: usize = 5;
+const MEDIA_DELAYS: [u32; 5] = [160, 260, 420, 650, 900];
+const KEEP_WARM_MS: u32 = 4_000;
 const MOUSE_LEAVE: u32 = 0x02a3; // WM_MOUSELEAVE
 const HOTKEY: i32 = 1;
 const MIXER_HOTKEY: i32 = 2;
@@ -100,12 +105,13 @@ impl Drop for Apartment {
 }
 
 struct App {
+    settings: Option<settings::Settings>,
     panel: Panel,
     preference: Option<std::path::PathBuf>,
     integration: crate::integration::Integration,
     requesting_radio: bool,
     devices: Devices,
-    paint: Canvas,
+    paint: Option<Canvas>,
     tray: Tray,
     scale: f32,
     tick: u32,
@@ -115,6 +121,7 @@ struct App {
     wheel: i32,
     motion: Motion,
     frames: std::sync::mpsc::SyncSender<()>,
+    media_retry: usize,
     frame_pending: bool,
     entrance: Option<Entrance>,
     slide: Option<PageSlide>,
@@ -190,7 +197,13 @@ pub fn run(tray_only: bool, mixer: bool) -> Result<()> {
 }
 
 fn create(preference: Option<std::path::PathBuf>) -> Result<HWND> {
-    let theme = preference.as_deref().map(Theme::load).unwrap_or_default();
+    let manual = preference.as_deref().and_then(Theme::load);
+    let follow_system = preference.is_some() && manual.is_none();
+    let theme = if follow_system {
+        Theme::system()
+    } else {
+        manual.unwrap_or_default()
+    };
     let mixer_default = preference.as_ref().is_some_and(|p| {
         std::fs::read_to_string(p.with_file_name("tray.txt")).is_ok_and(|s| s.trim() == "mixer")
     });
@@ -253,14 +266,13 @@ fn create(preference: Option<std::path::PathBuf>) -> Result<HWND> {
         if !tray_added {
             SetTimer(Some(hwnd), TRAY_RETRY, 3000, None);
         }
-        let mut devices = Devices::new(hwnd);
-        devices.refresh(Page::Home, true, false);
-        let paint = Canvas::new()?;
+        let devices = Devices::new(hwnd);
         let mut integration = crate::integration::Integration::default();
         let restored = preference
             .as_deref()
             .is_none_or(|path| integration.load(hwnd, path));
         let state = App {
+            settings: None,
             panel: Panel {
                 curve: preference
                     .as_deref()
@@ -268,16 +280,18 @@ fn create(preference: Option<std::path::PathBuf>) -> Result<HWND> {
                     .unwrap_or_default(),
                 mixer_default,
                 takeover: integration.enabled(),
+                blocked: crate::blocklist::Blocklist::load(preference.as_deref()),
                 startup: crate::integration::startup().ok(),
                 notice: (!restored).then_some("接管启动失败"),
                 theme,
+                follow_system,
                 ..Default::default()
             },
             preference,
             integration,
             requesting_radio: false,
             devices,
-            paint,
+            paint: None,
             tray,
             scale: 1.,
             tick: 0,
@@ -287,6 +301,7 @@ fn create(preference: Option<std::path::PathBuf>) -> Result<HWND> {
             wheel: 0,
             motion: Motion::default(),
             frames: frame_clock(hwnd),
+            media_retry: 0,
             frame_pending: false,
             entrance: None,
             slide: None,
@@ -377,6 +392,30 @@ fn pop_frame(hwnd: HWND) {
         }
     }
 }
+// Match the monitor interface path to WMI's DISPLAY\...\..._0 instance.
+pub(crate) fn display_instance(monitor: HMONITOR) -> Option<String> {
+    let mut info = MONITORINFOEXW::default();
+    info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+    let mut device = DISPLAY_DEVICEW {
+        cb: size_of::<DISPLAY_DEVICEW>() as u32,
+        ..Default::default()
+    };
+    unsafe {
+        GetMonitorInfoW(monitor, &mut info.monitorInfo).ok().ok()?;
+        EnumDisplayDevicesW(
+            PCWSTR(info.szDevice.as_ptr()),
+            0,
+            &mut device,
+            EDD_GET_DEVICE_INTERFACE_NAME,
+        )
+        .ok()
+        .ok()?;
+    }
+    let path = String::from_utf16_lossy(&device.DeviceID);
+    let (id, _) = path.strip_prefix("\\\\?\\")?.split_once("#{")?;
+    Some(format!("{}_0", id.replace('#', "\\").to_ascii_uppercase()))
+}
+
 fn position(hwnd: HWND) {
     unsafe {
         let mut pt = POINT::default();
@@ -406,7 +445,10 @@ fn position(hwnd: HWND) {
             .min((work.right - work.left) as f32 / (WIDTH + 2 * margin_x) as f32)
             .min((work.bottom - work.top) as f32 / (HEIGHT + 2 * margin_y) as f32);
         let px = |v: i32| (v as f32 * scale).round() as i32;
+        let instance = display_instance(monitor);
         app(|a| {
+            a.panel.display_instance = instance;
+            a.devices.change(Change::Screen(monitor.0 as usize));
             a.scale = scale;
             a.entrance = None;
         });
@@ -431,6 +473,10 @@ fn show(hwnd: HWND) {
     show_for(hwnd, None)
 }
 fn show_for(hwnd: HWND, target: Option<HWND>) {
+    unsafe {
+        let _ = KillTimer(Some(hwnd), IDLE_RELEASE);
+    }
+    sync_theme(hwnd);
     app(|a| a.overlay_target = target);
     let entering = unsafe { !IsWindowVisible(hwnd).as_bool() };
     position(hwnd);
@@ -541,6 +587,7 @@ fn hide(hwnd: HWND) {
         let _ = KillTimer(Some(hwnd), WATCH_FOCUS);
         app(|a| a.watched_foreground = None);
         let _ = KillTimer(Some(hwnd), REFRESH);
+        let _ = KillTimer(Some(hwnd), MEDIA_RETRY);
         if GetCapture() == hwnd {
             let _ = ReleaseCapture();
         }
@@ -556,6 +603,7 @@ fn hide(hwnd: HWND) {
             a.motion = Motion::default();
         });
         let _ = ShowWindow(hwnd, SW_HIDE);
+        SetTimer(Some(hwnd), IDLE_RELEASE, KEEP_WARM_MS, None);
     }
 }
 fn toggle(hwnd: HWND) {
@@ -567,11 +615,25 @@ fn toggle(hwnd: HWND) {
 }
 
 fn set_theme(hwnd: HWND, theme: Theme) {
+    apply_theme(hwnd, theme, false, true);
+}
+
+fn sync_theme(hwnd: HWND) {
+    if app(|a| a.panel.follow_system) {
+        let theme = Theme::system();
+        if app(|a| a.panel.theme != theme) {
+            apply_theme(hwnd, theme, true, false);
+        }
+    }
+}
+
+fn apply_theme(hwnd: HWND, theme: Theme, follow: bool, save: bool) {
     app(|a| {
+        a.panel.follow_system = follow;
         a.panel.theme = theme;
         a.tray.update(theme);
         if let Some(path) = a.preference.as_deref() {
-            if theme.save(path).is_err() {
+            if save && Theme::save((!follow).then_some(theme), path).is_err() {
                 a.panel.notice = Some("无法保存主题");
             }
         }
@@ -586,6 +648,7 @@ fn set_theme(hwnd: HWND, theme: Theme) {
         );
     }
     redraw(hwnd);
+    settings::repaint();
 }
 
 // Both pages are rendered offscreen so GDI application icons and Direct2D
@@ -662,10 +725,11 @@ impl PageSlide {
             let frame = Surface::new(dc, rect);
             ReleaseDC(Some(hwnd), dc);
             let old = old?;
-            a.paint.paint(old.dc, &rect, a.scale, &a.panel).ok()?;
-            let back = page == Page::Home
-                || from == Page::Preferences
-                || from == Page::Outputs && page == Page::Mixer;
+            a.paint
+                .as_ref()?
+                .paint(old.dc, &rect, a.scale, &a.panel)
+                .ok()?;
+            let back = page == Page::Home || from == Page::Outputs && page == Page::Mixer;
             Some(Self {
                 old,
                 frame: frame?,
@@ -715,6 +779,24 @@ impl PageSlide {
         }
     }
 }
+fn reload_displays(hwnd: HWND) {
+    let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+    let instance = display_instance(monitor);
+    app(|a| {
+        let p = &mut a.panel;
+        p.display_instance = instance;
+        p.state.screen_info = None;
+        p.state.brightness = None;
+        p.notice = if crate::profiles::dir().is_some_and(|root| p.library.refresh(&root).is_ok()) {
+            None
+        } else {
+            Some("目录读取失败")
+        };
+        a.devices.change(Change::Screen(monitor.0 as usize));
+    });
+    redraw(hwnd);
+}
+
 fn navigate(hwnd: HWND, page: Page) {
     app(|a| {
         a.slide = PageSlide::begin(hwnd, a, page);
@@ -722,10 +804,6 @@ fn navigate(hwnd: HWND, page: Page) {
         a.motion = Motion::default();
         if page == Page::Bluetooth || a.panel.page == Page::Bluetooth {
             a.devices.change(Change::Discover(page == Page::Bluetooth));
-        }
-        if page == Page::Preferences {
-            a.panel.startup = crate::integration::startup().ok();
-            a.panel.takeover = a.integration.enabled();
         }
         a.panel.navigate(page);
         a.devices.refresh(page, true, false);
@@ -800,7 +878,136 @@ fn toggle_mixer_default() {
         a.panel.mixer_default = on;
     })
 }
+fn set_curve(hwnd: HWND, next: crate::panel::Curve) {
+    app(|a| {
+        if a.preference.as_ref().is_some_and(|path| {
+            std::fs::create_dir_all(path.parent().unwrap())
+                .and_then(|_| std::fs::write(path.with_file_name("curve.txt"), next.key()))
+                .is_err()
+        }) {
+            a.panel.notice = Some("保存失败");
+            return;
+        }
+        a.panel.curve = next;
+    });
+    redraw(hwnd);
+}
+
 fn activate(hwnd: HWND, item: Item) {
+    use crate::profiles;
+    match item {
+        Item::ProfileReload => {
+            reload_displays(hwnd);
+            return;
+        }
+        Item::ProfileNext | Item::ProfilePrev => {
+            app(|a| {
+                if a.panel.enabled(item) {
+                    if item == Item::ProfileNext {
+                        a.panel.library.index += 1
+                    } else {
+                        a.panel.library.index -= 1
+                    }
+                }
+            });
+            redraw(hwnd);
+            return;
+        }
+        Item::ProfileEdit | Item::ProfileGuide | Item::ProfileNew | Item::ProfileFolder => {
+            let path = app(|a| {
+                let root = profiles::dir()?;
+                profiles::prepare(&root).ok()?;
+                let p = &a.panel;
+                match item {
+                    Item::ProfileEdit => Some(profiles::file(
+                        &root,
+                        &p.library.entries.get(p.library.index)?.0,
+                    )),
+                    Item::ProfileGuide => Some(root.join("AI-Guide.txt")),
+                    Item::ProfileNew => {
+                        profiles::template(&root, profiles::model(p.display_instance.as_deref()?)?)
+                            .ok()
+                    }
+                    _ => Some(root),
+                }
+            });
+            let opened = path.is_some_and(|path| unsafe {
+                let result = if item == Item::ProfileFolder {
+                    ShellExecuteW(
+                        None,
+                        w!("open"),
+                        &HSTRING::from(path.as_os_str()),
+                        None,
+                        None,
+                        SW_SHOWNORMAL,
+                    )
+                } else {
+                    ShellExecuteW(
+                        None,
+                        w!("open"),
+                        &HSTRING::from(
+                            std::env::var_os("SystemRoot")
+                                .map(std::path::PathBuf::from)
+                                .unwrap_or_default()
+                                .join("System32")
+                                .join("notepad.exe")
+                                .as_os_str(),
+                        ),
+                        &HSTRING::from(format!("\"{}\"", path.display())),
+                        None,
+                        SW_SHOWNORMAL,
+                    )
+                };
+                result.0 as isize > 32
+            });
+            if !opened {
+                app(|a| a.panel.notice = Some("打开失败"));
+                redraw(hwnd)
+            }
+            return;
+        }
+        _ => {}
+    }
+    if let Item::BlockDevice(mac, _, remove) = item {
+        let Some(name) = app(|a| {
+            a.panel
+                .state
+                .bluetooth
+                .as_ref()?
+                .devices
+                .iter()
+                .find(|d| d.nearby && d.address == Some(mac))
+                .map(|d| d.name.clone())
+        }) else {
+            return;
+        };
+        if remove || crate::blocklist::confirm(hwnd, mac, &name) {
+            app(|a| {
+                a.panel.notice = Some(a.panel.blocked.update(mac, name, remove));
+                a.tick = 0;
+            });
+            redraw(hwnd);
+        }
+        return;
+    }
+    if item == Item::ManageBlocked {
+        let choices = app(|a| {
+            a.panel.blocked.retry();
+            a.panel.blocked.choices()
+        });
+        if choices.is_empty() {
+            app(|a| a.panel.notice = Some("黑名单为空"));
+        } else if let Some(index) = crate::blocklist::select(hwnd, &choices) {
+            let (mac, name) = choices[index].clone();
+            let remove = true;
+            app(|a| {
+                a.panel.notice = Some(a.panel.blocked.update(mac, name, remove));
+                a.tick = 0;
+            });
+        }
+        redraw(hwnd);
+        return;
+    }
     if let Item::Pair(id, _, false) = item {
         let Some(name) = app(|a| {
             a.panel
@@ -829,26 +1036,25 @@ fn activate(hwnd: HWND, item: Item) {
         }
     }
     let page = app(|a| a.panel.page);
-    if item == Item::CurveMode {
-        app(|a| {
-            let next = a.panel.curve.next();
-            if a.preference.as_ref().is_some_and(|path| {
-                std::fs::create_dir_all(path.parent().unwrap())
-                    .and_then(|_| std::fs::write(path.with_file_name("curve.txt"), next.key()))
-                    .is_err()
-            }) {
-                a.panel.notice = Some("保存失败");
-                return;
-            }
-            a.panel.curve = next;
-        });
-        redraw(hwnd);
+    if item == Item::Settings {
+        if settings::show_settings(hwnd).is_err() {
+            app(|a| a.panel.notice = Some("设置窗口打开失败"));
+            redraw(hwnd);
+        }
         return;
     }
     if let Item::OptionRow(row) = item {
         app(|a| a.panel.notice = None);
         match row {
-            0 => set_theme(hwnd, app(|a| a.panel.theme.opposite())),
+            0 => {
+                let follow = app(|a| !a.panel.follow_system);
+                let theme = if follow {
+                    Theme::system()
+                } else {
+                    app(|a| a.panel.theme)
+                };
+                apply_theme(hwnd, theme, follow, true);
+            }
             1 => toggle_mixer_default(),
             2..=4 => app(|a| {
                 if !a.preference.as_deref().is_some_and(|path| {
@@ -858,9 +1064,12 @@ fn activate(hwnd: HWND, item: Item) {
                 }
                 a.panel.takeover = a.integration.enabled();
             }),
-            5 => match crate::integration::toggle_startup() {
+            5 => match crate::integration::toggle_startup(hwnd) {
                 Ok(on) => app(|a| a.panel.startup = Some(on)),
-                Err(_) => app(|a| a.panel.notice = Some("自启设置失败")),
+                Err(message) => app(|a| {
+                    a.panel.startup = crate::integration::startup().ok();
+                    a.panel.notice = Some(message);
+                }),
             },
             _ => {}
         }
@@ -868,8 +1077,6 @@ fn activate(hwnd: HWND, item: Item) {
         return;
     }
     let target = match item {
-        Item::Settings => Some(Page::Preferences),
-        Item::Back if page == Page::Preferences => Some(app(|a| a.panel.origin)),
         Item::Back => Some(page.back()),
         Item::OpenMixer | Item::Sound => Some(Page::Mixer),
         Item::Outputs => Some(Page::Outputs),
@@ -886,11 +1093,22 @@ fn activate(hwnd: HWND, item: Item) {
         redraw(hwnd);
         return;
     }
+    if item == Item::OpenTrack {
+        if let Some(track) = app(|a| a.panel.state.track.clone()) {
+            app(|a| {
+                a.panel.notice = Some("正在定位…");
+                a.tick = 0;
+            });
+            redraw(hwnd);
+            crate::media_open::open(hwnd, track);
+        }
+        return;
+    }
     if item == Item::Appearance {
         set_theme(hwnd, app(|a| a.panel.theme.opposite()));
         return;
     }
-    if let Some(uri) = item.uri(app(|a| a.panel.origin)) {
+    if let Some(uri) = item.uri(page) {
         hide(hwnd);
         unsafe {
             let result = ShellExecuteW(
@@ -929,8 +1147,15 @@ fn activate(hwnd: HWND, item: Item) {
                     _ => None,
                 };
                 a.panel.pending = a.panel.notice.map(|_| command);
+                a.panel.link_started =
+                    (matches!(command, Change::WifiLink(..) | Change::BluetoothLink(..))
+                        && animations_enabled())
+                    .then(Instant::now);
             });
             redraw(hwnd);
+            if matches!(item, Item::Previous | Item::Next) {
+                retry_media(hwnd);
+            }
             if item == Item::Play {
                 // Commit the new icon before a slow or unusually fast player can reply.
                 unsafe {
@@ -1052,7 +1277,10 @@ fn scroll_frame(hwnd: HWND) {
     let changed = app(|a| {
         let p = &mut a.panel;
         if p.page != Page::Mixer || a.motion.last.is_none() {
-            return p.page == Page::Mixer || a.slide.is_some();
+            return p.page == Page::Mixer
+                || a.slide.is_some()
+                || p.link_animation().is_some()
+                || p.art_transition.is_some();
         }
         let next = a.motion.advance(p.scroll, p.max_scroll(), Instant::now());
         let moved = (next * a.scale).round() != (p.scroll * a.scale).round();
@@ -1109,6 +1337,13 @@ fn key(hwnd: HWND, key: VIRTUAL_KEY) {
     redraw(hwnd);
 }
 
+fn retry_media(hwnd: HWND) {
+    app(|a| a.media_retry = 0);
+    unsafe {
+        SetTimer(Some(hwnd), MEDIA_RETRY, MEDIA_DELAYS[0], None);
+    }
+}
+
 fn refresh(hwnd: HWND) {
     if let Some(target) = app(|a| a.overlay_target) {
         let fg = unsafe { GetForegroundWindow() };
@@ -1146,21 +1381,35 @@ fn paint(hwnd: HWND) {
         let mut rect = RECT::default();
         let _ = GetClientRect(hwnd, &mut rect);
         app(|a| {
-            if a.panel.animate_mutes(Instant::now()) && !a.frame_pending {
+            if a.paint.is_none() {
+                a.paint = Canvas::new().ok();
+            }
+            let Some(canvas) = a.paint.as_ref() else {
+                return;
+            };
+            if !a.panel.fading() {
+                a.panel.art_transition = None;
+            }
+            if (a.panel.animate_mutes(Instant::now())
+                || a.panel.link_animation().is_some()
+                || a.panel.fading())
+                && !a.frame_pending
+                && IsWindowVisible(hwnd).as_bool()
+            {
                 a.frame_pending = a.frames.try_send(()).is_ok();
             }
             if a.slide
                 .as_ref()
-                .is_some_and(|s| s.draw(dc, rect, &a.paint, &a.panel, a.scale))
+                .is_some_and(|s| s.draw(dc, rect, canvas, &a.panel, a.scale))
             {
                 a.schedule();
                 return;
             }
             a.slide = None;
-            if a.paint.paint(dc, &rect, a.scale, &a.panel).is_err() {
+            if canvas.paint(dc, &rect, a.scale, &a.panel).is_err() {
                 if let Ok(new) = Canvas::new() {
-                    a.paint = new;
-                    let _ = a.paint.paint(dc, &rect, a.scale, &a.panel);
+                    let _ = new.paint(dc, &rect, a.scale, &a.panel);
+                    a.paint = Some(new);
                 }
             }
         });
@@ -1171,6 +1420,7 @@ fn paint(hwnd: HWND) {
 unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     unsafe {
         match msg {
+            WM_SETTINGCHANGE | WM_THEMECHANGED => sync_theme(hwnd),
             FRAME => scroll_frame(hwnd),
             WM_PAINT => paint(hwnd),
             WM_ERASEBKGND => return LRESULT(1),
@@ -1229,6 +1479,17 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                     }
                 }
             }
+            crate::media_open::DONE => {
+                if wp.0 != 0 {
+                    hide(hwnd);
+                } else {
+                    app(|a| {
+                        a.panel.notice = Some("未找到播放窗口");
+                        a.tick = 0;
+                    });
+                    redraw(hwnd);
+                }
+            }
             RADIO_PERMISSION => {
                 app(|a| {
                     if !a.requesting_radio {
@@ -1246,6 +1507,10 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             }
             tray::SET_THEME => set_theme(hwnd, if wp.0 == 3 { Theme::Light } else { Theme::Dark }),
             tray::EXIT | WM_CLOSE => {
+                let prefs = settings::current();
+                if !prefs.0.is_null() {
+                    let _ = DestroyWindow(prefs);
+                }
                 let _ = DestroyWindow(hwnd);
             }
             WM_DESTROY => {
@@ -1282,6 +1547,61 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 app(|a| a.panel.hover = None);
                 redraw(hwnd);
             }
+            WM_TIMER if wp.0 == IDLE_RELEASE => {
+                if IsWindowVisible(hwnd).as_bool()
+                    || app(|a| {
+                        // Keep the hooks, tray and Bluetooth registrations alive. Dropping
+                        // idle channels releases each COM object on its owning worker.
+                        a.paint = None;
+                        if !a.devices.idle() {
+                            return false;
+                        }
+                        // Leave the screen worker attached while the settings slider
+                        // is active; it owns the selected monitor and its hardware handle.
+                        let keep_screen = a.settings.as_ref().is_some_and(|s| s.view.tab == 3);
+                        a.devices.release_idle(hwnd, keep_screen);
+                        let state = &mut a.panel.state;
+                        state.mix = None;
+                        state.icons = Default::default();
+                        state.wifi = None;
+                        state.bluetooth = None;
+                        state.mixer_ready = false;
+                        state.wifi_ready = false;
+                        state.bluetooth_ready = false;
+                        state.track = None;
+                        state.playback_intent = None;
+                        a.panel.art_transition = None;
+                        a.panel.mute_frames.clear();
+                        if a.settings.is_none() {
+                            a.panel.library = Default::default();
+                        }
+                        true
+                    })
+                {
+                    let _ = KillTimer(Some(hwnd), IDLE_RELEASE);
+                }
+            }
+            crate::media::CHANGED => {
+                if IsWindowVisible(hwnd).as_bool() && app(|a| a.panel.page == Page::Home) {
+                    app(|a| a.devices.refresh_media());
+                    retry_media(hwnd);
+                }
+            }
+            WM_TIMER if wp.0 == MEDIA_RETRY => {
+                let _ = KillTimer(Some(hwnd), MEDIA_RETRY);
+                if IsWindowVisible(hwnd).as_bool() {
+                    app(|a| {
+                        if a.panel.page != Page::Home {
+                            return;
+                        }
+                        a.devices.refresh_media();
+                        a.media_retry += 1;
+                        if let Some(&delay) = MEDIA_DELAYS.get(a.media_retry) {
+                            SetTimer(Some(hwnd), MEDIA_RETRY, delay, None);
+                        }
+                    });
+                }
+            }
             WM_TIMER if wp.0 == WATCH_FOCUS => check_focus(hwnd),
             WM_TIMER if wp.0 == REFRESH && IsWindowVisible(hwnd).as_bool() => refresh(hwnd),
             WM_TIMER if wp.0 == TRAY_RETRY => {
@@ -1290,6 +1610,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 }
             }
             devices::UPDATED => {
+                let mut new_track = false;
                 let dirty = app(|a| {
                     let old = a.panel.state.clone();
                     let notice = a.panel.notice;
@@ -1298,10 +1619,27 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                         a.panel.pending = None;
                         a.tick = 0;
                     }
+                    new_track = a.panel.page == Page::Home
+                        && a.panel.state.track.as_ref().is_some_and(|t| {
+                            !old.track.as_ref().is_some_and(|o| {
+                                o.source == t.source && o.title == t.title && o.artist == t.artist
+                            })
+                        });
+                    let previous = old.track.as_ref().and_then(|t| t.art.as_ref());
+                    let current = a.panel.state.track.as_ref().and_then(|t| t.art.as_ref());
+                    if previous != current && a.panel.page == Page::Home && animations_enabled() {
+                        a.panel.art_transition = Some((Instant::now(), previous.cloned()));
+                    }
                     a.panel.reconcile();
                     old != a.panel.state || notice != a.panel.notice
                 });
+                if dirty && !settings::current().0.is_null() {
+                    redraw(settings::current());
+                }
                 if dirty && IsWindowVisible(hwnd).as_bool() {
+                    if new_track {
+                        retry_media(hwnd);
+                    }
                     redraw(hwnd);
                 }
             }
@@ -1423,18 +1761,15 @@ fn window_smoke() {
             }
         };
         click(Item::Settings);
-        verify_slide(false);
-        assert_eq!(app(|a| a.panel.page), Page::Preferences);
-        click(Item::OptionRow(0));
-        assert_eq!(app(|a| a.panel.theme), Theme::Light);
-        click(Item::OptionRow(0));
-        click(Item::OptionRow(1));
-        assert!(app(|a| a.panel.mixer_default));
-        click(Item::OptionRow(1));
-        key(hwnd, VK_ESCAPE);
-        assert_eq!(app(|a| a.panel.page), Page::Home);
-        verify_slide(true);
+        let prefs = settings::current();
+        assert!(IsWindowVisible(prefs).as_bool());
+        assert!(!IsWindowVisible(hwnd).as_bool());
+        SendMessageW(prefs, WM_CLOSE, None, None);
+        assert!(settings::current().0.is_null());
+        show(hwnd);
+        pump(300);
         click(Item::Sound);
+        verify_slide(false);
         assert_eq!(app(|a| a.panel.page), Page::Mixer);
         pump(500);
         println!(

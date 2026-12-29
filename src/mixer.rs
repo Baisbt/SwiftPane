@@ -344,7 +344,7 @@ fn app_info(control: &IAudioSessionControl2, endpoint: &str, instance: &str) -> 
     }
 }
 
-fn executable(pid: u32) -> Option<String> {
+pub(crate) fn executable(pid: u32) -> Option<String> {
     let mut buf = vec![0u16; 32768];
     let mut len = buf.len() as u32;
     unsafe {

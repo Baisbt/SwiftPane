@@ -27,7 +27,15 @@ fn command() -> Result<Vec<u16>> {
     use std::os::windows::ffi::OsStrExt;
     Ok(cmd.encode_wide().chain([0]).collect())
 }
-pub fn startup() -> Result<bool> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Startup {
+    Off,
+    On,
+    Missing,
+    Other,
+}
+
+fn entry() -> Result<Option<String>> {
     let mut data = [0u16; 512];
     let mut size = size_of_val(&data) as u32;
     let status = unsafe {
@@ -42,35 +50,100 @@ pub fn startup() -> Result<bool> {
         )
     };
     if status == ERROR_FILE_NOT_FOUND {
-        return Ok(false);
+        return Ok(None);
     }
     status.ok()?;
-    if data.get(..size as usize / 2) != Some(command()?.as_slice()) {
-        return Err(E_ACCESSDENIED.into());
+    let value = &data[..size as usize / 2];
+    let value = value.strip_suffix(&[0]).unwrap_or(value);
+    if value.contains(&0) {
+        return Err(E_INVALIDARG.into());
     }
-    Ok(true)
+    String::from_utf16(value).map(Some).map_err(|_| E_INVALIDARG.into())
 }
-pub fn toggle_startup() -> Result<bool> {
-    unsafe {
-        if startup()? {
-            RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN, NAME).ok()?;
-        } else {
-            let cmd = command()?;
-            if cmd.len() > 260 {
-                return Err(E_INVALIDARG.into());
-            }
-            RegSetKeyValueW(
-                HKEY_CURRENT_USER,
-                RUN,
-                NAME,
-                REG_SZ.0,
-                Some(cmd.as_ptr().cast()),
-                (cmd.len() * 2) as u32,
-            )
-            .ok()?;
+
+fn classify(value: Option<&str>, current: &str, missing: impl FnOnce(&Path) -> bool) -> Startup {
+    let Some(value) = value else { return Startup::Off };
+    if value == current {
+        return Startup::On;
+    }
+    // Only repair the exact command format written by SwiftPane on a local drive.
+    if let Some(path) = value.strip_prefix('"').and_then(|s| s.strip_suffix("\" --tray")) {
+        let file = Path::new(path);
+        if !path.contains('"') && file.is_absolute()
+            && matches!(file.components().next(), Some(std::path::Component::Prefix(p))
+                if matches!(p.kind(), std::path::Prefix::Disk(_)))
+            && file.file_name().is_some_and(|n| n.eq_ignore_ascii_case("SwiftPane.exe"))
+            && missing(file)
+        {
+            return Startup::Missing;
         }
     }
-    startup()
+    Startup::Other
+}
+
+fn state(value: Option<&str>) -> Result<Startup> {
+    let cmd = command()?;
+    let current = String::from_utf16(&cmd[..cmd.len()-1]).map_err(|_| Error::from(E_INVALIDARG))?;
+    Ok(classify(value, &current, |path| matches!(path.try_exists(), Ok(false))))
+}
+
+pub fn startup() -> Result<Startup> {
+    state(entry()?.as_deref())
+}
+
+pub fn toggle_startup(hwnd: HWND) -> std::result::Result<Startup, &'static str> {
+    let old = entry().map_err(|_| "无法读取启动项")?;
+    let mode = state(old.as_deref()).map_err(|_| "程序路径异常")?;
+    let cmd = command().map_err(|_| "程序路径异常")?;
+    if mode != Startup::On && cmd.len() > 260 {
+        return Err("自启路径过长");
+    }
+    if mode == Startup::Other {
+        let text = windows::core::HSTRING::from(format!(
+            "已存在其他 SwiftPane 启动命令：\n{}\n\n是否替换为当前程序？\n{}",
+            old.as_deref().unwrap_or_default(), String::from_utf16_lossy(&cmd[..cmd.len()-1])
+        ));
+        let answer = unsafe {
+            MessageBoxW(Some(hwnd), &text, w!("替换开机启动项"),
+                MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING)
+        };
+        if answer != IDYES {
+            return startup().map_err(|_| "无法读取启动项");
+        }
+    }
+    if entry().map_err(|_| "无法读取启动项")? != old {
+        return Err("启动项已变更");
+    }
+    let status = unsafe {
+        if mode == Startup::On {
+            RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN, NAME)
+        } else {
+            RegSetKeyValueW(HKEY_CURRENT_USER, RUN, NAME, REG_SZ.0,
+                Some(cmd.as_ptr().cast()), (cmd.len() * 2) as u32)
+        }
+    };
+    if status == ERROR_ACCESS_DENIED {
+        return Err("无自启写入权限");
+    }
+    status.ok().map_err(|_| "启动项写入失败")?;
+    let expected = if mode == Startup::On { Startup::Off } else { Startup::On };
+    if startup().ok() != Some(expected) {
+        return Err("启动项校验失败");
+    }
+    Ok(expected)
+}
+
+#[test]
+fn startup_distinguishes_stale_and_conflicting_commands() {
+    let current = r#""D:\App\SwiftPane.exe" --tray"#;
+    let old = r#""D:\Old Apps\SwiftPane.exe" --tray"#;
+    assert_eq!(classify(None, current, |_| false), Startup::Off);
+    assert_eq!(classify(Some(current), current, |_| false), Startup::On);
+    assert_eq!(classify(Some(old), current, |_| true), Startup::Missing);
+    assert_eq!(classify(Some(old), current, |_| false), Startup::Other);
+    for other in [r#""D:\Old\Other.exe" --tray"#, "unknown", r#""D:\Old\SwiftPane.exe" --other"#] {
+        assert_eq!(classify(Some(other), current, |_| true), Startup::Other);
+    }
 }
 
 type Cache = Mutex<Option<(Instant, Vec<RECT>)>>;

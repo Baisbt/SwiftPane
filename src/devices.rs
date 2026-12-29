@@ -1,7 +1,7 @@
 use crate::{
     audio::{Audio, Sound},
     bluetooth::{Bluetooth, BluetoothInfo},
-    brightness::Brightness,
+    brightness::Screen,
     icons::Icons,
     media::{Action, Media, Track},
     mixer::{Mix, Mixer},
@@ -29,6 +29,7 @@ pub enum Change {
     Volume(u8, crate::panel::Curve),
     Mute,
     Brightness(u8),
+    Screen(usize),
     Media(Action),
     AppLevel(u64, u32),
     AppMute(u64),
@@ -58,13 +59,15 @@ impl Change {
 // Keep slider feedback local. A slow WMI reply must never jump the thumb
 // back to an earlier position or hold up Core Audio or media controls.
 struct Worker {
+    // Keep the receiver dormant until the first request for this device.
+    launch: Option<Box<dyn FnOnce() + Send>>,
     requests: Sender<Option<Change>>,
     pending: usize,
 }
 
 enum Sample {
     Audio(Option<Sound>),
-    Brightness(Option<u8>),
+    Brightness(Option<(u8, String, crate::profiles::Mode, u8)>),
     Media(Option<Track>),
     Mixer(Option<Mix>, Icons),
     Bluetooth(Option<BluetoothInfo>),
@@ -82,34 +85,59 @@ impl Worker {
         results: &Sender<Reply>,
         create: fn() -> Option<D>,
         update: fn(&D, Change) -> bool,
+        read: impl FnMut(Option<&D>) -> Sample + Send + 'static,
+    ) -> Self {
+        Self::start_targeted(window, results, move |_| create(), update, read)
+    }
+
+    fn start_targeted<D: 'static>(
+        window: HWND,
+        results: &Sender<Reply>,
+        create: impl Fn(usize) -> Option<D> + Send + 'static,
+        update: fn(&D, Change) -> bool,
         mut read: impl FnMut(Option<&D>) -> Sample + Send + 'static,
     ) -> Self {
         let (requests, queue) = channel::<Option<Change>>();
         let results = results.clone();
         let hwnd = window.0 as usize;
-        thread::spawn(move || {
+        let run = move || {
             let initialized = unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.is_ok();
             let mut device = None;
+            let mut retry_at = None;
+            let mut target = 0;
             while let Ok(first) = queue.recv() {
                 let mut count = 0;
                 let mut batch: Vec<Change> = Vec::new();
                 for command in std::iter::once(first).chain(queue.try_iter()) {
                     count += 1;
-                    if let Some(command) = command {
+                    if let Some(Change::Screen(id)) = command {
+                        batch.clear();
+                        target = id;
+                        device = None;
+                        retry_at = None;
+                    } else if let Some(command) = command {
                         if batch.last().is_some_and(|&prev| command.replaces(prev)) {
                             batch.pop();
                         }
                         batch.push(command);
                     }
                 }
-                if device.is_none() && initialized {
-                    device = create();
+                let waiting = retry_at.is_some_and(|t| std::time::Instant::now() < t);
+                if device.is_none() && initialized && !waiting {
+                    device = create(target);
                 }
                 let mut failed = false;
                 for change in batch {
                     failed |= !device.as_ref().is_some_and(|d| update(d, change));
                 }
-                let sample = read(device.as_ref());
+                let mut sample = read(device.as_ref());
+                if matches!(sample, Sample::Brightness(_))
+                    && device.is_some()
+                    && (failed || matches!(sample, Sample::Brightness(None)))
+                {
+                    sample = Sample::Brightness(None);
+                    retry_at = Some(std::time::Instant::now() + std::time::Duration::from_secs(30));
+                }
                 if matches!(
                     sample,
                     Sample::Brightness(None)
@@ -138,8 +166,9 @@ impl Worker {
             if initialized {
                 unsafe { RoUninitialize() };
             }
-        });
+        };
         Self {
+            launch: Some(Box::new(run)),
             requests,
             pending: 0,
         }
@@ -147,6 +176,9 @@ impl Worker {
     fn send(&mut self, command: Option<Change>) {
         if (self.pending == 0 || command.is_some()) && self.requests.send(command).is_ok() {
             self.pending += 1;
+            if let Some(run) = self.launch.take() {
+                thread::spawn(run);
+            }
         }
     }
 }
@@ -155,6 +187,8 @@ impl Worker {
 pub struct State {
     pub audio: Option<Sound>,
     pub brightness: Option<u8>,
+    pub screen_info: Option<(crate::profiles::Mode, u8)>,
+    pub brightness_source: Option<String>,
     pub track: Option<Track>,
     pub power: Option<(Option<u8>, bool)>,
     pub mix: Option<Mix>,
@@ -205,11 +239,29 @@ pub struct Devices {
     bluetooth: Worker,
     wifi: Worker,
     replies: Receiver<Reply>,
+    tx: Sender<Reply>,
 }
 
 impl Devices {
     pub fn new(window: HWND) -> Self {
         let (tx, replies) = channel();
+        Self::with_channel(window, tx, replies)
+    }
+
+    // Replace idle senders with lazy workers without moving COM handles to
+    // the GUI thread. All pending replies must have been applied first.
+    pub fn release_idle(&mut self, window: HWND, keep_screen: bool) {
+        debug_assert!(self.idle());
+        let (_, empty) = channel();
+        let rx = std::mem::replace(&mut self.replies, empty);
+        let mut fresh = Self::with_channel(window, self.tx.clone(), rx);
+        if keep_screen {
+            std::mem::swap(&mut self.screen, &mut fresh.screen);
+        }
+        *self = fresh;
+    }
+
+    fn with_channel(window: HWND, tx: Sender<Reply>, replies: Receiver<Reply>) -> Self {
         let mut icons = Icons::default();
         Self {
             audio: Worker::start(
@@ -223,17 +275,20 @@ impl Devices {
                 },
                 |d| Sample::Audio(d.and_then(Audio::read)),
             ),
-            screen: Worker::start(
+            screen: Worker::start_targeted(
                 window,
                 &tx,
-                Brightness::new,
+                Screen::open,
                 |d, c| matches!(c, Change::Brightness(n) if d.set(n)),
-                |d| Sample::Brightness(d.and_then(Brightness::read)),
+                |d| Sample::Brightness(d.and_then(Screen::sample)),
             ),
-            player: Worker::start(
+            player: Worker::start_targeted(
                 window,
                 &tx,
-                Media::new,
+                {
+                    let hwnd = window.0 as usize;
+                    move |_| Media::watching(hwnd)
+                },
                 |d, c| matches!(c, Change::Media(a) if d.control(a)),
                 |d| Sample::Media(d.and_then(Media::read)),
             ),
@@ -281,7 +336,29 @@ impl Devices {
                 |d| Sample::Wifi(d.and_then(Wifi::read)),
             ),
             replies,
+            tx,
         }
+    }
+
+    pub fn refresh_brightness(&mut self) {
+        self.screen.send(None);
+    }
+
+    pub fn refresh_media(&mut self) {
+        self.player.send(None);
+    }
+
+    pub fn idle(&self) -> bool {
+        [
+            &self.audio,
+            &self.screen,
+            &self.player,
+            &self.mixer,
+            &self.bluetooth,
+            &self.wifi,
+        ]
+        .iter()
+        .all(|w| w.pending == 0)
     }
 
     pub fn refresh(&mut self, page: Page, full: bool, playback_pending: bool) {
@@ -299,6 +376,7 @@ impl Devices {
                 self.audio.send(None);
                 self.mixer.send(None);
             }
+
             Page::Bluetooth if full => self.bluetooth.send(None),
             Page::Wifi if full => self.wifi.send(None),
             _ => {}
@@ -308,7 +386,7 @@ impl Devices {
     pub fn change(&mut self, command: Change) {
         match command {
             Change::Volume(..) | Change::Mute => &mut self.audio,
-            Change::Brightness(_) => &mut self.screen,
+            Change::Brightness(_) | Change::Screen(_) => &mut self.screen,
             Change::Media(_) => &mut self.player,
             Change::AppLevel(..) | Change::AppMute(_) | Change::Output(_) => &mut self.mixer,
             Change::Pair(..)
@@ -340,7 +418,11 @@ impl Devices {
             }
             match reply.sample {
                 Sample::Audio(v) => state.audio = v,
-                Sample::Brightness(v) => state.brightness = v,
+                Sample::Brightness(v) => {
+                    state.screen_info = v.as_ref().map(|s| (s.2, s.3));
+                    (state.brightness, state.brightness_source) =
+                        v.map(|(n, id, _, _)| (n, id)).unzip();
+                }
                 Sample::Media(v) => state.accept_track(v, reply.failed),
                 Sample::Mixer(v, icons) => {
                     let current = |mix: &Option<Mix>| {
@@ -381,6 +463,8 @@ mod tests {
     #[test]
     fn play_is_immediate_and_ignores_a_stale_success_but_not_failure() {
         let old = super::Track {
+            source: String::new(),
+            art: None,
             title: "track".into(),
             artist: "".into(),
             playing: false,

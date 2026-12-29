@@ -58,6 +58,8 @@ fn probe() {
 fn sample_panel() -> panel::Panel {
     let mut p = panel::Panel::default();
     p.state.track = Some(media::Track {
+        source: "Music".into(),
+        art: None,
         title: "アンコール / Encore".into(),
         artist: "White Girl".into(),
         playing: true,
@@ -113,6 +115,7 @@ fn sample_panel() -> panel::Panel {
             .iter()
             .enumerate()
             .map(|(i, &name)| bluetooth::Device {
+                address: Some(i as u64 + 1),
                 id: i as u64,
                 name: name.to_owned(),
                 connected: i < 2,
@@ -274,16 +277,34 @@ fn preview() {
         }
         for (name, theme) in [("dark", theme::Theme::Dark), ("light", theme::Theme::Light)] {
             p.theme = theme;
-            p.startup = Some(false);
+            p.startup = Some(crate::integration::Startup::Off);
             for (suffix, page) in [
                 ("", panel::Page::Home),
-                ("-settings", panel::Page::Preferences),
                 ("-mixer", panel::Page::Mixer),
                 ("-bt", panel::Page::Bluetooth),
                 ("-wifi", panel::Page::Wifi),
                 ("-outputs", panel::Page::Outputs),
+                ("-bili", panel::Page::Home),
+                ("-douyin", panel::Page::Home),
+                ("-bt-link", panel::Page::Bluetooth),
+                ("-wifi-link", panel::Page::Wifi),
             ] {
                 p.navigate(page);
+                p.state.track.as_mut().unwrap().art = match suffix {
+                    "-bili" | "-douyin" => Some(media::preview_badge(suffix == "-bili")),
+                    _ => None,
+                };
+                if suffix.ends_with("-link") {
+                    p.pending = Some(if page == panel::Page::Wifi {
+                        crate::devices::Change::WifiLink(1, true)
+                    } else {
+                        crate::devices::Change::BluetoothLink(2, true)
+                    });
+                    p.notice = Some("正在连接…");
+                    p.link_started =
+                        Some(std::time::Instant::now() - std::time::Duration::from_millis(350));
+                    assert!(p.link_animation().is_some());
+                }
                 canvas.paint(dc, &rect, scale, &p).unwrap();
                 let _ = GdiFlush();
                 file.truncate(54);
@@ -310,4 +331,140 @@ fn preview() {
         let _ = DeleteObject(bitmap.into());
         let _ = DeleteDC(dc);
     }
+}
+
+#[test]
+fn settings_hit_areas() {
+    use render::preferences::*;
+    let p = sample_panel();
+    for tab in 0..4 {
+        let view = View {
+            tab,
+            ..Default::default()
+        };
+        let controls = view.layout();
+        for (i, (action, panel::Rect(x, y, w, h))) in controls.iter().copied().enumerate() {
+            assert!(x >= 0. && y >= 0. && x + w <= W as f32 && y + h <= H as f32);
+            assert_eq!(
+                view.hit(&p, x + w / 2., y + h / 2.),
+                action.enabled(&p).then_some(action)
+            );
+            for (_, panel::Rect(a, b, c, d)) in &controls[..i] {
+                assert!(x + w <= *a || y + h <= *b || a + c <= x || b + d <= y);
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "Render standalone settings with example data"]
+fn settings_preview() {
+    use render::preferences::*;
+    let mut p = sample_panel();
+    p.startup = Some(crate::integration::Startup::Off);
+    p.display_instance = Some(r"DISPLAY\BOE0B70\sample".into());
+    p.state.brightness_source = p.display_instance.clone();
+    p.state.screen_info = Some((crate::profiles::Mode::Wmi, 70));
+    p.library.entries = vec![(
+        "TRG0000".into(),
+        crate::profiles::parse("TRG0000", crate::profiles::EXAMPLE),
+    )];
+    let len = (W * H * 4) as u32;
+    let bmi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: 40,
+            biWidth: W,
+            biHeight: H,
+            biPlanes: 1,
+            biBitCount: 32,
+            biSizeImage: len,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    unsafe {
+        let mut bits = std::ptr::null_mut();
+        let dc = CreateCompatibleDC(None);
+        let bitmap = CreateDIBSection(Some(dc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0).unwrap();
+        let prev = SelectObject(dc, bitmap.into());
+        let canvas = render::Canvas::new().unwrap();
+        let rect = RECT {
+            right: W,
+            bottom: H,
+            ..Default::default()
+        };
+        for (name, theme) in [("dark", theme::Theme::Dark), ("light", theme::Theme::Light)] {
+            p.theme = theme;
+            for (tab, section) in ["settings", "shortcuts", "curves", "displays"]
+                .iter()
+                .enumerate()
+            {
+                canvas
+                    .preferences(
+                        dc,
+                        &rect,
+                        1.,
+                        &p,
+                        &View {
+                            tab,
+                            ..Default::default()
+                        },
+                    )
+                    .unwrap();
+                let _ = GdiFlush();
+                let mut file = b"BM".to_vec();
+                for n in [
+                    len + 54,
+                    0,
+                    54,
+                    40,
+                    W as u32,
+                    H as u32,
+                    0x200001,
+                    0,
+                    len,
+                    0,
+                    0,
+                    0,
+                    0,
+                ] {
+                    file.extend(n.to_le_bytes());
+                }
+                file.extend_from_slice(std::slice::from_raw_parts(bits.cast::<u8>(), len as usize));
+                std::fs::write(format!("target/{name}-{section}.bmp"), file).unwrap();
+            }
+        }
+        drop(canvas);
+        SelectObject(dc, prev);
+        let _ = DeleteObject(bitmap.into());
+        let _ = DeleteDC(dc);
+    }
+}
+
+#[test]
+fn settings_brightness_slider() {
+    use render::preferences::*;
+    let mut p = sample_panel();
+    let v = View {
+        tab: 3,
+        ..Default::default()
+    };
+    assert_eq!(v.hit(&p, 474., 172.), Some(LEVEL));
+    assert_eq!(
+        [
+            level_at(10.),
+            level_at(324.),
+            level_at(474.),
+            level_at(624.),
+            level_at(700.)
+        ],
+        [0, 0, 50, 100, 100]
+    );
+    assert_eq!(
+        p.step(panel::Item::Brightness, -20),
+        Some(devices::Change::Brightness(50))
+    );
+    p.state.brightness = None;
+    assert_eq!(v.hit(&p, 474., 172.), None);
+    assert_eq!(p.step(panel::Item::Brightness, 2), None);
 }

@@ -1,17 +1,22 @@
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 mod audio;
 mod bluetooth;
+mod blocklist;
 mod brightness;
 #[cfg(test)]
 mod checks;
 mod devices;
+mod display_driver;
 mod icons;
 mod integration;
 mod media;
+mod media_open;
 mod mixer;
 mod panel;
+mod profiles;
 mod render;
 mod theme;
+mod glyph;
 mod tray;
 mod wifi;
 mod window;

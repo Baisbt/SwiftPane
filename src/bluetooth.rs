@@ -51,6 +51,7 @@ pub struct BluetoothInfo {
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct Device {
+    pub address: Option<u64>,
     pub id: u64,
     pub name: String,
     pub connected: bool,
@@ -66,6 +67,13 @@ pub struct Bluetooth {
     radio: Radio,
     access: Cell<Option<RadioAccessStatus>>,
     targets: RefCell<HashMap<u64, GUID>>,
+}
+
+const ADDRESS: &str = "System.Devices.Aep.DeviceAddress";
+fn address(d: &DeviceInformation) -> Option<u64> {
+    let value = d.Properties().ok()?.Lookup(&HSTRING::from(ADDRESS)).ok()?
+        .cast::<IPropertyValue>().ok()?.GetString().ok()?;
+    crate::blocklist::address(&value.to_string_lossy())
 }
 
 impl Bluetooth {
@@ -151,8 +159,10 @@ impl Bluetooth {
                 if rows.contains_key(&id) {
                     continue;
                 }
+                let address = address(&d);
                 rows.insert(id, d);
                 info.devices.push(Device {
+                    address,
                     id,
                     name: name.to_string_lossy(),
                     nearby: true,
@@ -296,7 +306,7 @@ impl Discovery {
         out
     }
     fn watch(&self, filter: &HSTRING) -> windows::core::Result<DeviceWatcher> {
-        let props: IIterable<HSTRING> = vec![HSTRING::from("System.Devices.Aep.IsPresent")].into();
+        let props: IIterable<HSTRING> = vec![HSTRING::from("System.Devices.Aep.IsPresent"), HSTRING::from(ADDRESS)].into();
         let w = DeviceInformation::CreateWatcherWithKindAqsFilterAndAdditionalProperties(
             filter,
             &props,
@@ -363,6 +373,7 @@ fn paired_devices(endpoints: &mut HashMap<u64, DeviceInformation>) -> HashMap<Ke
     let props: IIterable<HSTRING> = vec![
         HSTRING::from("System.Devices.Aep.ContainerId"),
         HSTRING::from(BATTERY),
+        HSTRING::from(ADDRESS),
         HSTRING::from("System.Devices.Aep.IsConnected"),
     ]
     .into();
@@ -418,6 +429,7 @@ fn paired_devices(endpoints: &mut HashMap<u64, DeviceInformation>) -> HashMap<Ke
                 name: name.to_string_lossy(),
                 ..Device::default()
             });
+            entry.address = entry.address.or_else(|| address(&row));
             endpoints.entry(entry.id).or_insert_with(|| row.clone());
             if let Some(n) = value(BATTERY)
                 .and_then(|v| {

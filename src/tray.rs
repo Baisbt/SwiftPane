@@ -23,17 +23,7 @@ pub struct Tray {
 impl Tray {
     fn icon(theme: Theme) -> Result<HICON> {
         // Opaque pixels on a transparent 32-bit icon, in bottom-up BGRA order.
-        let mut pixels = [0u32; 32 * 32];
-        for y in 0..32i32 {
-            for x in 0..32i32 {
-                for (cx, cy) in [(9, 10), (22, 21)] {
-                    let r = (x - cx) * (x - cx) + (y - cy) * (y - cy);
-                    if r <= 22 || ((x - cx).abs() <= 1 && (3..=28).contains(&y) && r > 36) {
-                        pixels[((31 - y) * 32 + x) as usize] = 0xff000000 | theme.palette().accent;
-                    }
-                }
-            }
-        }
+        let pixels = crate::glyph::pixels(32, theme.palette().accent);
         unsafe {
             CreateIcon(
                 None,
@@ -125,7 +115,7 @@ pub fn menu(hwnd: HWND, theme: Theme, mixer_default: bool) {
                 MF_STRING
             }
         };
-        let _ = AppendMenuW(menu, flags(Theme::Light), 3, w!("浅色主题（蓝白）"));
+        let _ = AppendMenuW(menu, flags(Theme::Light), 3, w!("浅色主题"));
         let _ = AppendMenuW(menu, flags(Theme::Dark), 4, w!("深色主题"));
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
         let _ = AppendMenuW(menu, MF_STRING, 2, w!("退出 SwiftPane"));
