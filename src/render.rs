@@ -24,6 +24,40 @@ fn color(c: u32) -> D2D1_COLOR_F {
         a: 1.,
     }
 }
+
+pub(crate) fn gradient(
+    target: &ID2D1RenderTarget,
+    colors: [u32; 2],
+    start: Vector2,
+    vector: (f32, f32),
+) -> Result<ID2D1LinearGradientBrush> {
+    let stops = [
+        D2D1_GRADIENT_STOP {
+            position: 0.,
+            color: color(colors[0]),
+        },
+        D2D1_GRADIENT_STOP {
+            position: 1.,
+            color: color(colors[1]),
+        },
+    ];
+    unsafe {
+        let collection =
+            target.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)?;
+        target.CreateLinearGradientBrush(
+            &D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                startPoint: start,
+                endPoint: Vector2 {
+                    X: start.X + vector.0,
+                    Y: start.Y + vector.1,
+                },
+            },
+            None,
+            &collection,
+        )
+    }
+}
+
 impl Rect {
     fn native(self) -> D2D_RECT_F {
         D2D_RECT_F {

@@ -17,6 +17,7 @@ pub const MIXER_DEFAULT: u32 = WM_APP + 7;
 
 pub struct Tray {
     data: NOTIFYICONDATAW,
+    home_key: bool,
     pub taskbar_created: u32,
 }
 
@@ -45,7 +46,12 @@ impl Tray {
             }
         }
     }
-    pub fn new(hwnd: HWND, hotkey: bool, mixer_key: bool, theme: Theme) -> Result<Self> {
+    pub fn new(
+        hwnd: HWND,
+        hotkey: bool,
+        mixer_key: Option<crate::shortcut::Shortcut>,
+        theme: Theme,
+    ) -> Result<Self> {
         let icon = Self::icon(theme)?;
         let mut data = NOTIFYICONDATAW {
             cbSize: size_of::<NOTIFYICONDATAW>() as u32,
@@ -56,27 +62,36 @@ impl Tray {
             hIcon: icon,
             ..Default::default()
         };
-        let tip = format!(
+        Self::tip(&mut data, hotkey, mixer_key);
+        let taskbar_created = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
+        Ok(Self {
+            data,
+            home_key: hotkey,
+            taskbar_created,
+        })
+    }
+    fn tip(data: &mut NOTIFYICONDATAW, home: bool, mixer: Option<crate::shortcut::Shortcut>) {
+        let text = format!(
             "SwiftPane · 快捷设置 {}\n音量合成器 {}",
-            if hotkey {
+            if home {
                 "Ctrl + Alt + Q"
             } else {
                 "（快捷键被占用）"
             },
-            if mixer_key {
-                "Ctrl + Alt + M"
-            } else {
-                "（可用中键打开）"
-            }
+            mixer
+                .map(|m| m.label())
+                .unwrap_or_else(|| "（可用中键打开）".into())
         );
-        for (slot, ch) in data.szTip.iter_mut().zip(tip.encode_utf16()) {
+        data.szTip.fill(0);
+        for (slot, ch) in data.szTip.iter_mut().zip(text.encode_utf16()) {
             *slot = ch;
         }
-        let taskbar_created = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
-        Ok(Self {
-            data,
-            taskbar_created,
-        })
+    }
+    pub fn mixer_tip(&mut self, key: Option<crate::shortcut::Shortcut>) {
+        Self::tip(&mut self.data, self.home_key, key);
+        unsafe {
+            let _ = Shell_NotifyIconW(NIM_MODIFY, &self.data);
+        }
     }
     pub fn add(&self) -> bool {
         unsafe { Shell_NotifyIconW(NIM_ADD, &self.data).as_bool() }

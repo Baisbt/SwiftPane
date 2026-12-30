@@ -58,21 +58,31 @@ fn entry() -> Result<Option<String>> {
     if value.contains(&0) {
         return Err(E_INVALIDARG.into());
     }
-    String::from_utf16(value).map(Some).map_err(|_| E_INVALIDARG.into())
+    String::from_utf16(value)
+        .map(Some)
+        .map_err(|_| E_INVALIDARG.into())
 }
 
 fn classify(value: Option<&str>, current: &str, missing: impl FnOnce(&Path) -> bool) -> Startup {
-    let Some(value) = value else { return Startup::Off };
+    let Some(value) = value else {
+        return Startup::Off;
+    };
     if value == current {
         return Startup::On;
     }
     // Only repair the exact command format written by SwiftPane on a local drive.
-    if let Some(path) = value.strip_prefix('"').and_then(|s| s.strip_suffix("\" --tray")) {
+    if let Some(path) = value
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix("\" --tray"))
+    {
         let file = Path::new(path);
-        if !path.contains('"') && file.is_absolute()
+        if !path.contains('"')
+            && file.is_absolute()
             && matches!(file.components().next(), Some(std::path::Component::Prefix(p))
                 if matches!(p.kind(), std::path::Prefix::Disk(_)))
-            && file.file_name().is_some_and(|n| n.eq_ignore_ascii_case("SwiftPane.exe"))
+            && file
+                .file_name()
+                .is_some_and(|n| n.eq_ignore_ascii_case("SwiftPane.exe"))
             && missing(file)
         {
             return Startup::Missing;
@@ -83,8 +93,11 @@ fn classify(value: Option<&str>, current: &str, missing: impl FnOnce(&Path) -> b
 
 fn state(value: Option<&str>) -> Result<Startup> {
     let cmd = command()?;
-    let current = String::from_utf16(&cmd[..cmd.len()-1]).map_err(|_| Error::from(E_INVALIDARG))?;
-    Ok(classify(value, &current, |path| matches!(path.try_exists(), Ok(false))))
+    let current =
+        String::from_utf16(&cmd[..cmd.len() - 1]).map_err(|_| Error::from(E_INVALIDARG))?;
+    Ok(classify(value, &current, |path| {
+        matches!(path.try_exists(), Ok(false))
+    }))
 }
 
 pub fn startup() -> Result<Startup> {
@@ -101,11 +114,16 @@ pub fn toggle_startup(hwnd: HWND) -> std::result::Result<Startup, &'static str> 
     if mode == Startup::Other {
         let text = windows::core::HSTRING::from(format!(
             "已存在其他 SwiftPane 启动命令：\n{}\n\n是否替换为当前程序？\n{}",
-            old.as_deref().unwrap_or_default(), String::from_utf16_lossy(&cmd[..cmd.len()-1])
+            old.as_deref().unwrap_or_default(),
+            String::from_utf16_lossy(&cmd[..cmd.len() - 1])
         ));
         let answer = unsafe {
-            MessageBoxW(Some(hwnd), &text, w!("替换开机启动项"),
-                MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING)
+            MessageBoxW(
+                Some(hwnd),
+                &text,
+                w!("替换开机启动项"),
+                MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING,
+            )
         };
         if answer != IDYES {
             return startup().map_err(|_| "无法读取启动项");
@@ -118,15 +136,25 @@ pub fn toggle_startup(hwnd: HWND) -> std::result::Result<Startup, &'static str> 
         if mode == Startup::On {
             RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN, NAME)
         } else {
-            RegSetKeyValueW(HKEY_CURRENT_USER, RUN, NAME, REG_SZ.0,
-                Some(cmd.as_ptr().cast()), (cmd.len() * 2) as u32)
+            RegSetKeyValueW(
+                HKEY_CURRENT_USER,
+                RUN,
+                NAME,
+                REG_SZ.0,
+                Some(cmd.as_ptr().cast()),
+                (cmd.len() * 2) as u32,
+            )
         }
     };
     if status == ERROR_ACCESS_DENIED {
         return Err("无自启写入权限");
     }
     status.ok().map_err(|_| "启动项写入失败")?;
-    let expected = if mode == Startup::On { Startup::Off } else { Startup::On };
+    let expected = if mode == Startup::On {
+        Startup::Off
+    } else {
+        Startup::On
+    };
     if startup().ok() != Some(expected) {
         return Err("启动项校验失败");
     }
@@ -141,7 +169,11 @@ fn startup_distinguishes_stale_and_conflicting_commands() {
     assert_eq!(classify(Some(current), current, |_| false), Startup::On);
     assert_eq!(classify(Some(old), current, |_| true), Startup::Missing);
     assert_eq!(classify(Some(old), current, |_| false), Startup::Other);
-    for other in [r#""D:\Old\Other.exe" --tray"#, "unknown", r#""D:\Old\SwiftPane.exe" --other"#] {
+    for other in [
+        r#""D:\Old\Other.exe" --tray"#,
+        "unknown",
+        r#""D:\Old\SwiftPane.exe" --other"#,
+    ] {
         assert_eq!(classify(Some(other), current, |_| true), Startup::Other);
     }
 }
@@ -408,6 +440,7 @@ pub struct Integration {
     worker: Option<Worker>,
     flags: [bool; 3],
     registered: Option<HWND>,
+    shortcut: crate::shortcut::Shortcut,
 }
 impl Integration {
     pub fn enabled(&self) -> [bool; 3] {
@@ -422,6 +455,21 @@ impl Integration {
     }
     fn set(&mut self, hwnd: HWND, index: usize, on: bool) -> Result<()> {
         if self.flags[index] == on {
+            return Ok(());
+        }
+        if index == 2 && self.shortcut != Default::default() {
+            if on {
+                if !self.shortcut.register(hwnd, MIXER_KEY) {
+                    return Err(E_FAIL.into());
+                }
+                self.registered = Some(hwnd);
+            } else {
+                unsafe {
+                    UnregisterHotKey(Some(hwnd), MIXER_KEY)?;
+                }
+                self.registered = None;
+            }
+            self.flags[2] = on;
             return Ok(());
         }
         if self.worker.is_none() {
@@ -439,7 +487,10 @@ impl Integration {
             return Err(E_FAIL.into());
         }
         self.flags[index] = on;
-        if !self.flags.contains(&true) {
+        if !self.flags[0]
+            && !self.flags[1]
+            && !(self.flags[2] && self.shortcut == Default::default())
+        {
             self.worker = None;
         }
         if index == 2 {
@@ -535,7 +586,43 @@ impl Hooks {
     }
 }
 impl Integration {
+    pub fn shortcut(&self) -> crate::shortcut::Shortcut {
+        self.shortcut
+    }
+
+    pub fn change_shortcut(
+        &mut self,
+        hwnd: HWND,
+        path: &Path,
+        next: crate::shortcut::Shortcut,
+    ) -> std::result::Result<(), &'static str> {
+        let old = self.shortcut;
+        let enabled = self.flags[2];
+        if enabled {
+            self.set(hwnd, 2, false).map_err(|_| "无法释放原快捷键")?;
+        }
+        self.shortcut = next;
+        let error = if enabled && self.set(hwnd, 2, true).is_err() {
+            "快捷键已被占用或系统保留"
+        } else if next.save(path).is_err() {
+            if enabled {
+                self.set(hwnd, 2, false)
+                    .map_err(|_| "保存失败，请重新设置")?;
+            }
+            "无法保存快捷键"
+        } else {
+            return Ok(());
+        };
+        self.shortcut = old;
+        if enabled {
+            self.set(hwnd, 2, true)
+                .map_err(|_| "原快捷键恢复失败，请重新启用")?;
+        }
+        Err(error)
+    }
+
     pub fn load(&mut self, hwnd: HWND, path: &Path) -> bool {
+        self.shortcut = crate::shortcut::Shortcut::load(path).unwrap_or_default();
         let mut ok = true;
         for (i, name) in ["taskbar", "win_a", "win_alt_v"].iter().enumerate() {
             if std::fs::read_to_string(path.with_file_name(format!("{name}.txt")))

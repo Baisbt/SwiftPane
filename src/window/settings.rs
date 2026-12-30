@@ -1,5 +1,7 @@
 use super::*;
-use crate::render::preferences::{Action, H, View, W};
+use crate::lyrics::{Parameter, Preferences};
+use crate::render::preferences::{Action, H, LYRICS, View, W, lyric_value_at};
+use crate::shortcut::Shortcut;
 use crate::render::preferences::{LEVEL, level_at};
 const CLASS_NAME: PCWSTR = w!("SwiftPane.Settings.1");
 const STYLE: WINDOW_STYLE = WINDOW_STYLE(WS_CAPTION.0 | WS_SYSMENU.0 | WS_MINIMIZEBOX.0);
@@ -152,6 +154,47 @@ pub(super) fn repaint() {
     }
     redraw(h);
 }
+// A launcher can supply STARTF_USESHOWWINDOW with SW_HIDE. Verify the
+// actual state instead of interpreting ShowWindow's previous-state return.
+fn present(host: HWND, hwnd: HWND) -> Result<()> {
+    unsafe {
+        if !IsWindow(Some(hwnd)).as_bool() {
+            return Err(E_FAIL.into());
+        }
+        // Transfer focus after the popup is gone, so its deactivation cannot
+        // take the settings window out of the foreground.
+        hide(host);
+        let _ = ShowWindow(hwnd, SW_RESTORE);
+        if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        }
+        if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+            show(host);
+            return Err(E_FAIL.into());
+        }
+        let _ = SetForegroundWindow(hwnd);
+        if GetForegroundWindow() != hwnd {
+            // A tray launch may not have foreground permission. Place the
+            // requested window above normal windows without keeping it pinned.
+            for order in [HWND_TOPMOST, HWND_NOTOPMOST] {
+                let _ = SetWindowPos(
+                    hwnd,
+                    Some(order),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+                );
+            }
+        }
+        repaint();
+        let _ = UpdateWindow(hwnd);
+        SetTimer(Some(host), IDLE_RELEASE, 350, None);
+    }
+    Ok(())
+}
+
 pub(super) fn show_settings(host: HWND) -> Result<()> {
     let origin = app(|a| a.panel.page);
     let existing = current();
@@ -161,13 +204,8 @@ pub(super) fn show_settings(host: HWND) -> Result<()> {
                 s.view.origin = origin;
             }
         });
-        hide(host);
+        present(host, existing)?;
         app(|a| a.paint = None);
-        unsafe {
-            let _ = ShowWindow(existing, SW_RESTORE);
-            let _ = SetForegroundWindow(existing);
-        }
-        repaint();
         return Ok(());
     }
     // The hidden panel can lend its render target to the settings window.
@@ -217,8 +255,6 @@ pub(super) fn show_settings(host: HWND) -> Result<()> {
             Some(instance),
             None,
         )?;
-        hide(host);
-        SetTimer(Some(host), IDLE_RELEASE, 350, None);
         app(|a| {
             a.panel.startup = crate::integration::startup().ok();
             a.panel.takeover = a.integration.enabled();
@@ -239,10 +275,10 @@ pub(super) fn show_settings(host: HWND) -> Result<()> {
                 },
             });
         });
-        repaint();
-        let _ = ShowWindow(hwnd, SW_SHOW);
-        let _ = SetForegroundWindow(hwnd);
-        let _ = UpdateWindow(hwnd);
+        if let Err(error) = present(host, hwnd) {
+            let _ = DestroyWindow(hwnd);
+            return Err(error);
+        }
     }
     Ok(())
 }
@@ -284,6 +320,192 @@ fn check_version(host: HWND) {
         };
     });
 }
+pub(super) fn recording() -> bool {
+    app(|a| a.settings.as_ref().is_some_and(|s| s.view.recording))
+}
+
+pub(super) fn start_lyrics(host: HWND) {
+    app(|state| {
+        if std::env::args_os().any(|arg| arg == "--no-lyrics") {
+            state.panel.lyric_warning =
+                Some("本次启动已禁用歌词，移除 --no-lyrics 后重新启动即可。");
+            return;
+        }
+        let prefs = state.panel.lyrics;
+        state.lyric_updates = crate::lyrics::start(prefs);
+        if state.lyric_updates.is_none() {
+            state.panel.lyric_warning = Some("歌词线程启动失败，请重新启动 SwiftPane。");
+        } else if prefs.shortcut == state.panel.mixer_shortcut
+            || !prefs.shortcut.register(host, LYRIC_KEY)
+        {
+            state.panel.lyric_warning = Some("歌词快捷键已被占用，请点击快捷键重新设置。");
+        } else {
+            state.lyric_key = Some(LYRIC_KEY);
+        }
+    });
+}
+
+impl App {
+    fn apply_lyrics(&mut self, next: Preferences, save: bool) {
+        if next != self.panel.lyrics {
+            self.panel.lyrics = next;
+            self.panel.notice = None;
+            if let Some(sender) = &self.lyric_updates
+                && sender.send(next).is_err()
+            {
+                self.panel.lyric_warning = Some("歌词线程已停止，请重新启动 SwiftPane。");
+            }
+        }
+        if save
+            && !self
+                .preference
+                .as_deref()
+                .is_some_and(|path| next.save(path).is_ok())
+        {
+            self.panel.notice = Some("歌词设置未能保存，本次修改仅在当前运行期间生效。");
+        }
+    }
+
+    fn set_lyric_key(&mut self, host: HWND, next: Shortcut) -> &'static str {
+        if next == self.panel.mixer_shortcut {
+            return "该组合已用于音量合成器";
+        }
+        if next == self.panel.lyrics.shortcut && self.lyric_key.is_some() {
+            return "已使用此快捷键";
+        }
+        let Some(path) = self.preference.as_deref() else {
+            return "无法保存快捷键";
+        };
+        let id = if self.lyric_key == Some(LYRIC_KEY) {
+            LYRIC_KEY + 1
+        } else {
+            LYRIC_KEY
+        };
+        if self.lyric_updates.is_some() && !next.register(host, id) {
+            return "快捷键已被占用或系统保留";
+        }
+        let prefs = Preferences {
+            shortcut: next,
+            ..self.panel.lyrics
+        };
+        if prefs.save(path).is_err() {
+            if self.lyric_updates.is_some() {
+                unsafe {
+                    let _ = UnregisterHotKey(Some(host), id);
+                }
+            }
+            return "无法保存快捷键";
+        }
+        self.panel.lyrics = prefs;
+        if self.lyric_updates.is_none() {
+            return "已保存，下次启用歌词时生效";
+        }
+        if let Some(old) = self.lyric_key.replace(id) {
+            unsafe {
+                let _ = UnregisterHotKey(Some(host), old);
+            }
+        }
+        self.panel.lyric_warning = None;
+        "快捷键已生效"
+    }
+}
+
+pub(super) fn toggle_lyrics() {
+    app(|state| {
+        let mut prefs = state.panel.lyrics;
+        prefs.visible = !prefs.visible;
+        state.apply_lyrics(prefs, true);
+    });
+}
+
+fn choose_lyric_color(hwnd: HWND, index: usize) {
+    use windows::Win32::UI::Controls::Dialogs::{CC_FULLOPEN, CC_RGBINIT, CHOOSECOLORW, ChooseColorW};
+    let swap = |rgb: u32| rgb.swap_bytes() >> 8;
+    let colors = app(|state| state.panel.lyrics.colors);
+    let mut custom = [COLORREF(0xFFFFFF); 16];
+    for (slot, rgb) in custom
+        .iter_mut()
+        .zip(colors.into_iter().chain(Preferences::default().colors))
+    {
+        *slot = COLORREF(swap(rgb));
+    }
+    let mut dialog = CHOOSECOLORW {
+        lStructSize: size_of::<CHOOSECOLORW>() as u32,
+        hwndOwner: hwnd,
+        rgbResult: COLORREF(swap(colors[index])),
+        lpCustColors: custom.as_mut_ptr(),
+        Flags: CC_RGBINIT | CC_FULLOPEN,
+        ..Default::default()
+    };
+    if unsafe { ChooseColorW(&mut dialog) }.as_bool() {
+        app(|state| {
+            let mut prefs = state.panel.lyrics;
+            prefs.colors[index] = swap(dialog.rgbResult.0);
+            state.apply_lyrics(prefs, true);
+        });
+    }
+}
+
+pub(super) fn reserved_key(id: i32) {
+    app(|a| {
+        let mut same = id == crate::integration::MIXER_KEY;
+        if let Some(s) = a.settings.as_mut() {
+            if s.view.tab == LYRICS {
+                same = a.lyric_key == Some(id);
+            }
+            s.view.recording = false;
+        }
+        a.panel.notice = Some(if same {
+            "已使用此快捷键"
+        } else {
+            "该快捷键已用于其他入口"
+        });
+    });
+    repaint();
+}
+
+fn bind_shortcut(candidate: std::result::Result<Shortcut, &'static str>) {
+    app(|a| {
+        let Some(s) = a.settings.as_mut() else { return };
+        s.view.recording = false;
+        let key = match candidate {
+            Ok(key) => key,
+            Err(msg) => {
+                a.panel.notice = Some(msg);
+                return;
+            }
+        };
+        if s.view.tab == LYRICS {
+            let host = s.host;
+            a.panel.notice = Some(a.set_lyric_key(host, key));
+            return;
+        }
+        if key == a.panel.lyrics.shortcut {
+            a.panel.notice = Some("该组合已用于歌词显示");
+            return;
+        }
+        if key == a.panel.mixer_shortcut {
+            a.panel.notice = Some("已使用此快捷键");
+            return;
+        }
+        let Some(path) = a.preference.as_deref() else {
+            a.panel.notice = Some("无法保存快捷键");
+            return;
+        };
+        let result = a.integration.change_shortcut(s.host, path, key);
+        a.panel.mixer_shortcut = a.integration.shortcut();
+        a.panel.takeover = a.integration.enabled();
+        a.tray
+            .mixer_tip(a.panel.takeover[2].then_some(a.panel.mixer_shortcut));
+        a.panel.notice = Some(match result {
+            Ok(()) if a.panel.takeover[2] => "快捷键已生效",
+            Ok(()) => "已保存，打开合成器快捷键开关后生效",
+            Err(msg) => msg,
+        });
+    });
+    repaint();
+}
+
 fn invoke(hwnd: HWND, action: Action) {
     let Some((host, origin)) = app(|a| {
         let s = a.settings.as_ref()?;
@@ -307,6 +529,32 @@ fn invoke(hwnd: HWND, action: Action) {
                 a.panel.notice = Some("无法保存更新设置");
             }
         }),
+        Action::RecordShortcut => app(|a| {
+            if let Some(s) = a.settings.as_mut() {
+                s.view.recording = !s.view.recording;
+            }
+        }),
+        Action::ResetShortcut => {
+            let lyrics = app(|state| {
+                state
+                    .settings
+                    .as_ref()
+                    .is_some_and(|settings| settings.view.tab == LYRICS)
+            });
+            bind_shortcut(Ok(if lyrics {
+                Shortcut::lyrics()
+            } else {
+                Shortcut::default()
+            }));
+        }
+        Action::ToggleLyrics => toggle_lyrics(),
+        Action::LyricColor(index) => choose_lyric_color(hwnd, index),
+        Action::LyricDirection(direction) => app(|state| {
+            let mut prefs = state.panel.lyrics;
+            prefs.direction = direction;
+            state.apply_lyrics(prefs, true);
+        }),
+        Action::LyricSlider(_) => return,
         Action::CheckUpdate => check_version(host),
         Action::Repository => open_site(hwnd, crate::update::REPO),
         Action::Releases => open_site(hwnd, crate::update::RELEASES),
@@ -323,9 +571,11 @@ fn invoke(hwnd: HWND, action: Action) {
                             s.transition = Some(next);
                         }
                     }
-                    if s.view.focus == Some(LEVEL) {
+                    if !matches!(s.view.focus, Some(Action::Tab(_))) {
                         s.view.focus = None;
                     }
+                    s.view.recording = false;
+                    s.view.wheel = 0;
                     s.view.tab = index;
                     s.view.hover = None;
                 }
@@ -377,10 +627,20 @@ fn invoke(hwnd: HWND, action: Action) {
     repaint();
 }
 
-fn adjust(hwnd: HWND, delta: i32) {
+fn adjust(hwnd: HWND, action: Action, delta: i32) {
+    if delta == 0 {
+        return;
+    }
     app(|a| {
-        let change = a.panel.step(Item::Brightness, delta);
-        a.submit(change);
+        if let Action::LyricSlider(param) = action {
+            let mut prefs = a.panel.lyrics;
+            let value = i32::from(param.value(&prefs)) + delta;
+            param.set(&mut prefs, value);
+            a.apply_lyrics(prefs, true);
+        } else {
+            let change = a.panel.step(Item::Brightness, delta);
+            a.submit(change);
+        }
     });
     redraw(hwnd);
 }
@@ -473,6 +733,15 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 redraw(hwnd);
             }
             WM_EXITSIZEMOVE | WM_DISPLAYCHANGE if displays() => reload_displays(hwnd),
+            WM_ACTIVATE if wp.0 as u16 == WA_INACTIVE as u16 => {
+                app(|a| {
+                    if let Some(s) = a.settings.as_mut() {
+                        s.view.recording = false;
+                    }
+                });
+                redraw(hwnd);
+                return DefWindowProcW(hwnd, msg, wp, lp);
+            }
             WM_ACTIVATE if wp.0 as u16 != WA_INACTIVE as u16 => {
                 app(|a| a.panel.startup = crate::integration::startup().ok());
                 if displays() {
@@ -509,7 +778,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                         .hit(&a.panel, x, pt.y as f32 / scale)
                 });
                 if msg == WM_MOUSEWHEEL {
-                    if hit == Some(LEVEL) {
+                    if let Some(action) = hit.filter(|action| action.is_slider()) {
                         let steps = app(|a| {
                             let v = &mut a.settings.as_mut().unwrap().view;
                             v.wheel += (wp.0 >> 16) as i16 as i32;
@@ -517,7 +786,12 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                             v.wheel %= 120;
                             ticks
                         });
-                        adjust(hwnd, steps * 2);
+                        let step = if matches!(action, Action::LyricSlider(Parameter::Shake)) {
+                            1
+                        } else {
+                            2
+                        };
+                        adjust(hwnd, action, steps * step);
                     }
                     return LRESULT(0);
                 }
@@ -543,8 +817,24 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                     }
                     v.hover = hit;
                     if msg == WM_LBUTTONDOWN {
+                        if hit != Some(Action::RecordShortcut) {
+                            v.recording = false;
+                        }
                         v.down = hit;
-                        v.focus = hit.filter(|i| *i == LEVEL);
+                        v.focus = hit.filter(|action| action.is_slider());
+                    }
+                    if let Some(Action::LyricSlider(param)) = v.down {
+                        let commit = msg == WM_LBUTTONUP;
+                        if commit {
+                            v.down = None;
+                        }
+                        let mut prefs = a.panel.lyrics;
+                        param.set(&mut prefs, lyric_value_at(param, x));
+                        if commit || prefs != a.panel.lyrics {
+                            a.apply_lyrics(prefs, commit);
+                            redraw(hwnd);
+                        }
+                        return None;
                     }
                     if v.down == Some(LEVEL) {
                         if msg == WM_LBUTTONUP {
@@ -576,11 +866,29 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                     if let Some(s) = a.settings.as_mut() {
                         s.view.hover = None;
                         if msg == WM_CAPTURECHANGED {
-                            s.view.down = None;
+                            if matches!(s.view.down.take(), Some(Action::LyricSlider(_))) {
+                                a.apply_lyrics(a.panel.lyrics, true);
+                            }
                         }
                     }
                 });
                 redraw(hwnd);
+            }
+            WM_KEYDOWN | WM_SYSKEYDOWN if recording() => {
+                if lp.0 & (1 << 30) != 0 {
+                    return LRESULT(0);
+                }
+                let key = VIRTUAL_KEY(wp.0 as u16);
+                if key == VK_ESCAPE {
+                    app(|a| {
+                        if let Some(s) = a.settings.as_mut() {
+                            s.view.recording = false;
+                        }
+                    });
+                    redraw(hwnd);
+                } else if let Some(result) = Shortcut::capture(key) {
+                    bind_shortcut(result);
+                }
             }
             WM_KEYDOWN => match VIRTUAL_KEY(wp.0 as u16) {
                 VK_ESCAPE => {
@@ -590,11 +898,12 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                     if app(|a| {
                         a.settings
                             .as_ref()
-                            .is_some_and(|s| s.view.tab == 3 && s.view.focus == Some(LEVEL))
+                            .is_some_and(|s| s.view.focus.is_some_and(Action::is_slider))
                     }) =>
                 {
                     adjust(
                         hwnd,
+                        app(|state| state.settings.as_ref()?.view.focus).unwrap_or(LEVEL),
                         if matches!(key, VK_LEFT | VK_DOWN) {
                             -1
                         } else {

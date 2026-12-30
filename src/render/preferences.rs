@@ -1,22 +1,32 @@
 use super::*;
 use crate::{
     integration::Startup,
+    lyrics::{Direction, Parameter},
     panel::{Curve, Item},
     theme::Theme,
 };
 
 pub const W: i32 = 744;
 pub const H: i32 = 492;
-const SECTIONS: [(&str, &str); 5] = [
+pub const LYRICS: usize = 4;
+pub const ABOUT: usize = 5;
+const SECTIONS: [(&str, &str); 6] = [
     ("\u{e790}", "常规"),
     ("\u{e765}", "快捷入口"),
     ("\u{e767}", "音量"),
     ("\u{e7f4}", "显示器适配"),
+    ("\u{e8d6}", "歌词显示"),
     ("\u{e946}", "关于"),
 ];
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
     Tab(usize),
+    RecordShortcut,
+    ResetShortcut,
+    ToggleLyrics,
+    LyricSlider(Parameter),
+    LyricColor(usize),
+    LyricDirection(Direction),
     CheckUpdate,
     AutoCheck,
     Releases,
@@ -36,9 +46,17 @@ pub struct View {
     pub focus: Option<Action>,
     pub origin: Page,
     pub wheel: i32,
+    pub recording: bool,
 }
 pub const RAIL: Rect = Rect(324., 169., 300., 6.);
 pub const LEVEL: Action = Control(Brightness);
+const LYRIC_START: f32 = 346.;
+const LYRIC_WIDTH: f32 = 275.;
+pub fn lyric_value_at(param: Parameter, pointer: f32) -> i32 {
+    let (min, max) = param.bounds();
+    let fraction = ((pointer - LYRIC_START) / LYRIC_WIDTH).clamp(0., 1.);
+    i32::from(min) + (fraction * f32::from(max - min)).round() as i32
+}
 pub fn level_at(x: f32) -> u8 {
     (((x - RAIL.0) / RAIL.2) * 100.).round().clamp(0., 100.) as u8
 }
@@ -59,10 +77,13 @@ impl View {
                 v.push((Control(OptionRow(5)), Rect(222., 342., 486., 76.)));
             }
             1 => {
-                for i in 0..3 {
+                v.push((Control(OptionRow(4)), Rect(222., 98., 486., 72.)));
+                v.push((RecordShortcut, Rect(242., 176., 292., 40.)));
+                v.push((ResetShortcut, Rect(542., 176., 146., 40.)));
+                for i in 0..2 {
                     v.push((
                         Control(OptionRow(i + 2)),
-                        Rect(222., 98. + 86. * i as f32, 486., 86.),
+                        Rect(222., 250. + 82. * i as f32, 486., 82.),
                     ));
                 }
             }
@@ -74,7 +95,35 @@ impl View {
                     v.push((VolumeMode(m), Rect(222., 98. + i as f32 * 98., 486., 86.)));
                 }
             }
-            4 => v.extend([
+            LYRICS => {
+                v.extend([
+                    (ToggleLyrics, Rect(565., 16., 143., 42.)),
+                    (RecordShortcut, Rect(338., 103., 248., 38.)),
+                    (ResetShortcut, Rect(596., 103., 96., 38.)),
+                ]);
+                for (index, param) in Parameter::ALL.into_iter().enumerate() {
+                    v.push((
+                        LyricSlider(param),
+                        Rect(
+                            LYRIC_START - 12.,
+                            173. + 46. * index as f32,
+                            LYRIC_WIDTH + 24.,
+                            36.,
+                        ),
+                    ));
+                }
+                for (index, direction) in Direction::ALL.into_iter().enumerate() {
+                    v.push((
+                        LyricDirection(direction),
+                        Rect(338. + 88. * index as f32, 334., 86., 34.),
+                    ));
+                }
+                v.extend([
+                    (LyricColor(0), Rect(240., 380., 146., 40.)),
+                    (LyricColor(1), Rect(544., 380., 146., 40.)),
+                ]);
+            }
+            ABOUT => v.extend([
                 (CheckUpdate, Rect(556., 235., 130., 42.)),
                 (AutoCheck, Rect(222., 300., 486., 60.)),
                 (Repository, Rect(222., 376., 236., 54.)),
@@ -102,8 +151,13 @@ impl View {
     }
 }
 impl Action {
+    pub fn is_slider(self) -> bool {
+        matches!(self, LEVEL | LyricSlider(_))
+    }
+
     pub fn enabled(self, p: &Panel) -> bool {
         match self {
+            LyricColor(1) => p.lyrics.direction != Direction::Solid,
             CheckUpdate => !matches!(
                 p.update,
                 crate::update::Status::Checking
@@ -145,9 +199,14 @@ impl Canvas {
             Rect(222., 54., 490., 24.),
             [
                 "选择外观，设置托盘操作和登录启动方式。",
-                "选择由 SwiftPane 接管的 Windows 入口。",
+                "Ctrl + Alt + Q 打开快捷设置，合成器快捷键可单独设置。",
                 "选择主音量和应用音量的调节曲线。",
                 "查看当前屏幕的亮度接口，管理本地适配方案。",
+                if v.recording {
+                    "按下新的组合键，按 Esc 取消。"
+                } else {
+                    "每句在主屏随机显示，译文跟随原文。"
+                },
                 "查看应用版本，获取 GitHub 上的最新正式版。",
             ][v.tab],
             &self.body,
@@ -165,16 +224,9 @@ impl Canvas {
                 self.fill(Rect(242., 342., 446., 1.), 0., c.divider);
             }
             1 => {
-                self.surface(Rect(222., 98., 486., 258.), c);
-                for y in [184., 270.] {
-                    self.fill(Rect(242., y, 446., 1.), 0., c.divider);
-                }
-                self.label(
-                    Rect(224., 378., 480., 24.),
-                    "Ctrl + Alt + Q   快捷设置       Ctrl + Alt + M   音量合成器",
-                    &self.body,
-                    c.secondary,
-                );
+                self.surface(Rect(222., 98., 486., 136.), c);
+                self.surface(Rect(222., 250., 486., 164.), c);
+                self.fill(Rect(242., 332., 446., 1.), 0., c.divider);
             }
             2 => self.label(
                 Rect(224., 403., 480., 28.),
@@ -182,7 +234,30 @@ impl Canvas {
                 &self.subtitle,
                 c.secondary,
             ),
-            4 => {
+            LYRICS => {
+                self.surface(Rect(222., 90., 486., 64.), c);
+                self.label(Rect(242., 102., 94., 40.), "显示快捷键", &self.body, c.text);
+                self.surface(Rect(222., 166., 486., 142.), c);
+                for top in [214., 260.] {
+                    self.fill(Rect(242., top, 446., 1.), 0., c.divider);
+                }
+                self.surface(Rect(222., 320., 486., 115.), c);
+                self.label(Rect(242., 334., 94., 34.), "渐变方向", &self.body, c.text);
+                self.fill(Rect(336., 332., 356., 38.), 10., c.background);
+                let bar = Rect(398., 393., 134., 14.);
+                if let Ok(brush) = gradient(
+                    &self.target,
+                    p.lyrics.gradient_colors(),
+                    Vector2 { X: bar.0, Y: bar.1 },
+                    p.lyrics.direction.vector(bar.2, bar.3),
+                ) {
+                    unsafe {
+                        self.target.FillRoundedRectangle(&bar.rounded(7.), &brush);
+                    }
+                }
+                self.outline(bar, 7., c.edge);
+            }
+            ABOUT => {
                 use crate::update::{Status, VERSION};
                 self.surface(Rect(222., 98., 486., 100.), c);
                 self.fill(Rect(244., 120., 56., 56.), 15., c.accent);
@@ -318,6 +393,114 @@ impl Canvas {
             let text = if a.enabled(p) { c.text } else { c.disabled };
             let y = r.center_y();
             match a {
+                ToggleLyrics => {
+                    if hot {
+                        self.fill(r, 10., c.hover);
+                    }
+                    self.label(Rect(578., r.1, 73., r.3), "显示歌词", &self.body, c.text);
+                    let on = p.lyrics.visible;
+                    self.fill(
+                        Rect(650., y - 12., 44., 24.),
+                        12.,
+                        if on { c.accent } else { c.track },
+                    );
+                    self.dot(
+                        if on { 682. } else { 662. },
+                        y,
+                        8.,
+                        if on { c.on_accent } else { c.secondary },
+                    );
+                }
+                LyricSlider(param) => {
+                    let value = param.value(&p.lyrics);
+                    let (name, label) = match param {
+                        Parameter::Shake => (
+                            "抖动频率",
+                            if value == 0 {
+                                "关闭".into()
+                            } else {
+                                format!("{:.1}×", f32::from(value) / 10.)
+                            },
+                        ),
+                        Parameter::Opacity => ("不透明度", format!("{value}%")),
+                        Parameter::Size => ("歌词大小", format!("{value} px")),
+                    };
+                    self.label(Rect(242., r.1, 90., r.3), name, &self.body, c.text);
+                    let (min, max) = param.bounds();
+                    let width = LYRIC_WIDTH * f32::from(value - min) / f32::from(max - min);
+                    self.fill(Rect(LYRIC_START, y - 3., LYRIC_WIDTH, 6.), 3., c.track);
+                    if width > 0. {
+                        self.fill(Rect(LYRIC_START, y - 3., width, 6.), 3., c.accent);
+                    }
+                    self.thumb(LYRIC_START + width, y, c.accent, hot, c);
+                    self.label(Rect(633., r.1, 55., r.3), &label, &self.value, c.text);
+                }
+                LyricDirection(direction) => {
+                    let selected = p.lyrics.direction == direction;
+                    if hot || selected {
+                        self.fill(r, 8., if selected { c.card } else { c.hover });
+                    }
+                    if selected {
+                        self.outline(r.inset(0.5), 8., c.edge);
+                    }
+                    self.label(
+                        r,
+                        direction.label(),
+                        &self.center_title,
+                        if selected { c.accent } else { c.secondary },
+                    );
+                }
+                LyricColor(index) => {
+                    let rgb = p.lyrics.colors[index];
+                    self.fill(r, 9., if hot { c.hover } else { c.background });
+                    self.outline(r.inset(0.5), 9., if hot { c.accent } else { c.edge });
+                    let enabled = a.enabled(p);
+                    self.dot(r.0 + 18., y, 10., c.track);
+                    self.dot(r.0 + 18., y, 9., if enabled { rgb } else { c.disabled });
+                    let name = if index == 0 { "起点" } else { "终点" };
+                    self.label(
+                        Rect(r.0 + 35., r.1, 38., r.3),
+                        name,
+                        &self.subtitle,
+                        if enabled { c.secondary } else { c.disabled },
+                    );
+                    self.label(
+                        Rect(r.0 + 65., r.1, 70., r.3),
+                        &format!("#{rgb:06X}"),
+                        &self.small_right,
+                        text,
+                    );
+                }
+                RecordShortcut => {
+                    self.fill(
+                        r,
+                        10.,
+                        if hot || v.recording {
+                            c.hover
+                        } else {
+                            c.background
+                        },
+                    );
+                    self.outline(
+                        r.inset(0.5),
+                        10.,
+                        if v.recording || hot { c.accent } else { c.edge },
+                    );
+                    let label = if v.recording {
+                        "请按快捷键…".to_string()
+                    } else if v.tab == LYRICS {
+                        p.lyrics.shortcut.label()
+                    } else {
+                        p.mixer_shortcut.label()
+                    };
+                    self.label(r, &label, &self.center_title, c.accent);
+                }
+                ResetShortcut => {
+                    if hot {
+                        self.fill(r, 10., c.hover);
+                    }
+                    self.label(r, "恢复默认", &self.center, c.secondary);
+                }
                 CheckUpdate => {
                     use crate::update::Status;
                     let busy = !a.enabled(p);
@@ -409,7 +592,7 @@ impl Canvas {
                     let ink = if selected { c.accent } else { c.text };
                     self.label(Rect(24., r.1, 32., r.3), SECTIONS[i].0, &self.icon, ink);
                     self.label(Rect(66., r.1, 108., r.3), SECTIONS[i].1, &self.body, ink);
-                    if i == 4 && p.update.available() {
+                    if i == ABOUT && p.update.available() {
                         self.update_dot(156., y, c.card);
                     }
                 }
@@ -471,7 +654,17 @@ impl Canvas {
                             p.takeover[0],
                         ),
                         3 => ("Win + A", "打开或收起快捷设置。", p.takeover[1]),
-                        4 => ("Win + Alt + V", "打开或收起音量合成器。", p.takeover[2]),
+                        4 => (
+                            "音量合成器快捷键",
+                            if v.recording {
+                                "按下新的组合键，Esc 取消"
+                            } else if p.takeover[2] {
+                                "按下方快捷键打开或收起合成器，点击可修改。"
+                            } else {
+                                "当前已关闭，开启后使用下方快捷键。"
+                            },
+                            p.takeover[2],
+                        ),
                         _ => (
                             "开机自启",
                             match p.startup {
@@ -632,7 +825,10 @@ impl Canvas {
                 self.outline(r.inset(3.), 9., c.accent);
             }
         }
-        if let Some(msg) = p.notice {
+        if let Some(msg) = p
+            .notice
+            .or_else(|| (v.tab == LYRICS).then_some(p.lyric_warning).flatten())
+        {
             self.label(Rect(222., 439., 485., 30.), msg, &self.body, c.warning);
         }
         unsafe { self.target.EndDraw(None, None) }

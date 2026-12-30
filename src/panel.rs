@@ -192,6 +192,10 @@ impl Item {
 
 #[derive(Default)]
 pub struct Panel {
+    pub mixer_shortcut: crate::shortcut::Shortcut,
+    pub lyrics: crate::lyrics::Preferences,
+    pub lyric_warning: Option<&'static str>,
+
     pub auto_check: bool,
     pub update: crate::update::Status,
     pub curve: Curve,

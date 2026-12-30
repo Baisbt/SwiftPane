@@ -343,7 +343,7 @@ fn preview() {
 fn settings_hit_areas() {
     use render::preferences::*;
     let p = sample_panel();
-    for tab in 0..5 {
+    for tab in 0..=ABOUT {
         let view = View {
             tab,
             ..Default::default()
@@ -406,19 +406,20 @@ fn settings_preview() {
                 "shortcuts",
                 "curves",
                 "displays",
+                "lyrics",
                 "about",
                 "badge-about",
             ]
             .iter()
             .enumerate()
             {
-                p.auto_check = tab == 5;
+                p.auto_check = tab > ABOUT;
                 p.update = if p.auto_check {
                     crate::update::Status::New("0.5.0".into())
                 } else {
                     Default::default()
                 };
-                let tab = tab.min(4);
+                let tab = tab.min(ABOUT);
                 canvas
                     .preferences(
                         dc,
@@ -459,6 +460,31 @@ fn settings_preview() {
         let _ = DeleteObject(bitmap.into());
         let _ = DeleteDC(dc);
     }
+}
+
+#[test]
+fn lyric_controls_track_their_displayed_values() {
+    use crate::lyrics::{Direction, Parameter};
+    use render::preferences::*;
+    let mut panel = sample_panel();
+    let view = View {
+        tab: LYRICS,
+        ..Default::default()
+    };
+    for param in Parameter::ALL {
+        let (min, max) = param.bounds();
+        assert_eq!(lyric_value_at(param, 0.), i32::from(min));
+        assert_eq!(lyric_value_at(param, W as f32), i32::from(max));
+        assert_eq!(lyric_value_at(param, 483.5), i32::from((min + max) / 2));
+    }
+    assert_eq!(
+        view.hit(&panel, 621., 283.),
+        Some(Action::LyricSlider(Parameter::Size))
+    );
+    assert_eq!(view.hit(&panel, 601., 400.), Some(Action::LyricColor(1)));
+    panel.lyrics.direction = Direction::Solid;
+    assert_eq!(view.hit(&panel, 601., 400.), None);
+    assert_eq!(view.hit(&panel, 275., 400.), Some(Action::LyricColor(0)));
 }
 
 #[test]

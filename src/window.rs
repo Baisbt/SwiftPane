@@ -34,7 +34,8 @@ const MEDIA_DELAYS: [u32; 5] = [160, 260, 420, 650, 900];
 const KEEP_WARM_MS: u32 = 4_000;
 const MOUSE_LEAVE: u32 = 0x02a3; // WM_MOUSELEAVE
 const HOTKEY: i32 = 1;
-const MIXER_HOTKEY: i32 = 2;
+const LYRIC_KEY: i32 = 4;
+
 const RADIO_PERMISSION: u32 = WM_APP + 8;
 
 const FRAME: u32 = WM_APP + 9;
@@ -105,6 +106,8 @@ impl Drop for Apartment {
 }
 
 struct App {
+    lyric_updates: Option<std::sync::mpsc::Sender<crate::lyrics::Preferences>>,
+    lyric_key: Option<i32>,
     update_rx: Option<std::sync::mpsc::Receiver<crate::update::Event>>,
     settings: Option<settings::Settings>,
     panel: Panel,
@@ -177,6 +180,7 @@ pub fn run(tray_only: bool, mixer: bool) -> Result<()> {
         RoInitialize(RO_INIT_SINGLETHREADED)?;
         let _apartment = Apartment;
         let hwnd = create(Theme::path())?;
+        settings::start_lyrics(hwnd);
         if !tray_only {
             if mixer {
                 navigate(hwnd, Page::Mixer);
@@ -251,27 +255,22 @@ fn create(preference: Option<std::path::PathBuf>) -> Result<HWND> {
             b'Q' as u32,
         )
         .is_ok();
-        let mixer_key = RegisterHotKey(
-            Some(hwnd),
-            MIXER_HOTKEY,
-            MOD_ALT | MOD_CONTROL | MOD_NOREPEAT,
-            b'M' as u32,
-        )
-        .is_ok();
-        let tray = Tray::new(hwnd, hotkey, mixer_key, theme)?;
+        let mut integration = crate::integration::Integration::default();
+        let restored = preference
+            .as_deref()
+            .is_none_or(|path| integration.load(hwnd, path));
+        let shortcut = integration.shortcut();
+        let mixer_key = integration.enabled()[2];
+        let tray = Tray::new(hwnd, hotkey, mixer_key.then_some(shortcut), theme)?;
         let tray_added = tray.add();
         #[cfg(test)]
         println!(
-            "Tray added: {tray_added}, registered Ctrl+Alt+Q: {hotkey}, Ctrl+Alt+M: {mixer_key}"
+            "Tray added: {tray_added}, registered Ctrl+Alt+Q: {hotkey}, mixer shortcut: {mixer_key}"
         );
         if !tray_added {
             SetTimer(Some(hwnd), TRAY_RETRY, 3000, None);
         }
         let devices = Devices::new(hwnd);
-        let mut integration = crate::integration::Integration::default();
-        let restored = preference
-            .as_deref()
-            .is_none_or(|path| integration.load(hwnd, path));
         let auto_check = preference.as_deref().is_some_and(crate::update::auto_check);
         // Startup is check-only. A download always requires a separate user action.
         let update_rx = if auto_check {
@@ -287,9 +286,14 @@ fn create(preference: Option<std::path::PathBuf>) -> Result<HWND> {
             crate::update::Status::Ready
         };
         let state = App {
+            lyric_updates: None,
+            lyric_key: None,
             update_rx,
             settings: None,
             panel: Panel {
+                mixer_shortcut: shortcut,
+                lyrics: preference.as_deref().map(crate::lyrics::Preferences::load).unwrap_or_default(),
+
                 auto_check,
                 update,
                 curve: preference
@@ -380,7 +384,13 @@ fn pop_scale(t: f32) -> f32 {
     1. + 0.16 * u * u * (1.65 - 2.65 * u)
 }
 fn pop_frame(hwnd: HWND) {
-    let Some(e) = app(|a| a.entrance) else { return };
+    // Keep the gear under the pointer until release, even during the entrance.
+    let Some(e) = app(|a| {
+        a.entrance
+            .filter(|_| a.panel.pressed != Some(Item::Settings))
+    }) else {
+        return;
+    };
     let t = e.start.elapsed().as_secs_f32() / 0.245;
     let factor = pop_scale(t);
     let scale = e.scale * factor;
@@ -1081,6 +1091,13 @@ fn activate(hwnd: HWND, item: Item) {
                     a.panel.notice = Some("接管设置失败");
                 }
                 a.panel.takeover = a.integration.enabled();
+                if row == 4 {
+                    a.tray
+                        .mixer_tip(a.panel.takeover[2].then_some(a.panel.mixer_shortcut));
+                    if a.panel.notice.is_some() {
+                        a.panel.notice = Some("设置失败，请检查快捷键冲突或保存权限");
+                    }
+                }
             }),
             5 => match crate::integration::toggle_startup(hwnd) {
                 Ok(on) => app(|a| a.panel.startup = Some(on)),
@@ -1286,6 +1303,23 @@ fn mouse(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) {
 
 fn scroll_frame(hwnd: HWND) {
     app(|a| a.frame_pending = false);
+    // The first paint can outlast the entrance animation. Do not advance the
+    // geometry past a press that arrived while Direct2D was initializing.
+    if app(|a| a.entrance.is_some())
+        && unsafe {
+            PeekMessageW(
+                &mut MSG::default(),
+                Some(hwnd),
+                WM_LBUTTONDOWN,
+                WM_LBUTTONDOWN,
+                PM_NOREMOVE,
+            )
+            .as_bool()
+        }
+    {
+        app(App::schedule);
+        return;
+    }
     pop_frame(hwnd);
     let mut pt = POINT::default();
     unsafe {
@@ -1442,8 +1476,15 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             FRAME => scroll_frame(hwnd),
             WM_PAINT => paint(hwnd),
             WM_ERASEBKGND => return LRESULT(1),
+            WM_HOTKEY if settings::recording() => {
+                settings::reserved_key(wp.0 as i32);
+            }
             WM_HOTKEY if wp.0 == HOTKEY as usize => toggle(hwnd),
-            WM_HOTKEY if wp.0 == MIXER_HOTKEY as usize => open_mixer(hwnd),
+            WM_HOTKEY if app(|state| state.lyric_key == Some(wp.0 as i32)) => {
+                settings::toggle_lyrics();
+                settings::repaint();
+            }
+
             tray::MIXER => {
                 navigate(hwnd, Page::Mixer);
                 show(hwnd);
@@ -1485,7 +1526,13 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             {
                 open_mixer(hwnd)
             }
-            crate::integration::MIXER => open_mixer(hwnd),
+            crate::integration::MIXER if settings::recording() => settings::reserved_key(crate::integration::MIXER_KEY),
+            crate::integration::MIXER
+                if app(|a| a.panel.takeover[2] && a.panel.mixer_shortcut == Default::default()) =>
+            {
+                open_mixer(hwnd)
+            }
+            crate::integration::OPEN if settings::recording() => settings::reserved_key(HOTKEY),
             crate::integration::OPEN => {
                 if IsWindowVisible(hwnd).as_bool() {
                     hide(hwnd)
@@ -1567,7 +1614,10 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             }
             WM_DESTROY => {
                 let _ = UnregisterHotKey(Some(hwnd), HOTKEY);
-                let _ = UnregisterHotKey(Some(hwnd), MIXER_HOTKEY);
+                if let Some(id) = app(|state| state.lyric_key.take()) {
+                    let _ = UnregisterHotKey(Some(hwnd), id);
+                }
+
                 APP.with(|cell| cell.take());
                 PostQuitMessage(0);
             }
@@ -1592,7 +1642,12 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 mouse(hwnd, msg, wp, lp)
             }
             WM_CAPTURECHANGED => {
-                app(|a| a.panel.pressed = None);
+                app(|a| {
+                    a.panel.pressed = None;
+                    if a.entrance.is_some() {
+                        a.schedule();
+                    }
+                });
                 redraw(hwnd);
             }
             MOUSE_LEAVE => {
@@ -1851,7 +1906,7 @@ fn window_smoke() {
         click(Item::Back);
         click(Item::OpenMixer);
         assert_eq!(app(|a| a.panel.page), Page::Mixer);
-        SendMessageW(hwnd, WM_HOTKEY, Some(WPARAM(MIXER_HOTKEY as usize)), None);
+        open_mixer(hwnd);
         assert!(!IsWindowVisible(hwnd).as_bool());
         SendMessageW(hwnd, tray::MIXER_DEFAULT, None, None);
         SendMessageW(hwnd, tray::TRAY, None, Some(LPARAM(WM_LBUTTONUP as isize)));
@@ -1894,12 +1949,9 @@ fn fullscreen_mixer() {
         let _ = ShowWindow(game, SW_SHOWNOACTIVATE);
         assert_eq!(fullscreen_window(hwnd, game), Some(game));
 
-        for (msg, id) in [
-            (crate::integration::MIXER, 0),
-            (WM_HOTKEY, MIXER_HOTKEY as usize),
-        ] {
+        for _ in 0..2 {
             if fullscreen_target(hwnd).is_some() {
-                SendMessageW(hwnd, msg, Some(WPARAM(id)), None);
+                open_mixer(hwnd);
                 println!("Exercised shortcut on fullscreen foreground window");
             } else {
                 navigate(hwnd, Page::Mixer);
@@ -1917,7 +1969,7 @@ fn fullscreen_mixer() {
                 }),
                 hwnd
             );
-            SendMessageW(hwnd, msg, Some(WPARAM(id)), None);
+            open_mixer(hwnd);
             assert!(!IsWindowVisible(hwnd).as_bool());
         }
         DestroyWindow(game).unwrap();
