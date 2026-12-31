@@ -424,8 +424,8 @@ impl QqCache {
             return result.clone();
         }
         let result = fetch(&track.0).map(Arc::new);
-        let ttl = if result.is_some() { 1800 } else { 20 };
-        if self.0.len() >= 8 {
+        let ttl = if result.is_some() { 900 } else { 20 };
+        if self.0.len() >= 4 {
             self.0.pop_front();
         }
         self.0.push_back((

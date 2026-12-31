@@ -398,8 +398,9 @@ impl Devices {
         .send(Some(command));
     }
 
-    pub fn apply(&mut self, state: &mut State) -> Option<&'static str> {
+    pub fn apply(&mut self, state: &mut State) -> (Option<&'static str>, bool) {
         let mut error = None;
+        let mut changed = false;
         for reply in self.replies.try_iter() {
             let (worker, msg) = match reply.sample {
                 Sample::Audio(_) => (&mut self.audio, "音量调整失败"),
@@ -417,13 +418,26 @@ impl Devices {
                 error = Some(msg);
             }
             match reply.sample {
-                Sample::Audio(v) => state.audio = v,
-                Sample::Brightness(v) => {
-                    state.screen_info = v.as_ref().map(|s| (s.2, s.3));
-                    (state.brightness, state.brightness_source) =
-                        v.map(|(n, id, _, _)| (n, id)).unzip();
+                Sample::Audio(v) => {
+                    changed |= state.audio != v;
+                    state.audio = v;
                 }
-                Sample::Media(v) => state.accept_track(v, reply.failed),
+                Sample::Brightness(v) => {
+                    let info = v.as_ref().map(|s| (s.2, s.3));
+                    let (brightness, source) = v.map(|(n, id, _, _)| (n, id)).unzip();
+                    changed |= state.screen_info != info
+                        || state.brightness != brightness
+                        || state.brightness_source != source;
+                    state.screen_info = info;
+                    state.brightness = brightness;
+                    state.brightness_source = source;
+                }
+                Sample::Media(v) => {
+                    let before = state.track.clone();
+                    let intent = state.playback_intent;
+                    state.accept_track(v, reply.failed);
+                    changed |= before != state.track || intent != state.playback_intent;
+                }
                 Sample::Mixer(v, icons) => {
                     let current = |mix: &Option<Mix>| {
                         mix.as_ref()
@@ -432,21 +446,24 @@ impl Devices {
                     if current(&state.mix) != current(&v) {
                         self.audio.send(None);
                     }
+                    changed |= !state.mixer_ready || state.mix != v || state.icons != icons;
                     state.mix = v;
                     state.icons = icons;
                     state.mixer_ready = true;
                 }
                 Sample::Bluetooth(v) => {
+                    changed |= !state.bluetooth_ready || state.bluetooth != v;
                     state.bluetooth = v;
                     state.bluetooth_ready = true;
                 }
                 Sample::Wifi(v) => {
+                    changed |= !state.wifi_ready || state.wifi != v;
                     state.wifi = v;
                     state.wifi_ready = true;
                 }
             }
         }
-        error
+        (error, changed)
     }
 }
 

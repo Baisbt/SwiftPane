@@ -1,33 +1,31 @@
 //! Pure lyric timeline + per-glyph motion core, ported from foo_limbus_lyrics.
 //! No Win32, no Direct2D, no global state: everything is a function of positionMs.
 
-use super::Entrance;
+use super::{Entrance, Exit, Movement};
 
 pub(super) const METEOR_HEIGHT: f32 = 150.;
 pub(super) const METEOR_DRIFT: f32 = 58.;
+pub(super) const PARTICLES_PER_GLYPH: usize = 24;
+pub(super) const PARTICLE_MAX_IN_EM: f32 = 3.6;
+#[cfg(test)]
+pub(super) const PARTICLE_MAX_OUT_EM: f32 = 5.6;
+pub(super) const PARTICLE_MAX_OUT_RIGHT_EM: f32 = 5.1;
+pub(super) const PARTICLE_MAX_OUT_LEFT_EM: f32 = 0.5;
+pub(super) const PARTICLE_MAX_OUT_UP_EM: f32 = 4.8;
+pub(super) const PARTICLE_MAX_OUT_DOWN_EM: f32 = 2.4;
 pub const SCRAMBLE_CHARSET: [char; 9] = ['#', '%', '?', '+', '*', '=', '<', '>', '&'];
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[allow(dead_code)]
-pub enum AnimationMode {
-    Classic,
-    RippleWave,
-    RippleShake,
-    FallWave,
-    FallShake,
-}
 
 #[derive(Clone, Copy, Debug)]
 pub struct MotionConfig {
     pub entrance: Entrance,
-    pub animation_mode: AnimationMode,
+    pub movement: Movement,
+    pub exit: Exit,
     pub enter_speed: f32,
     pub exit_speed: f32,
     pub bounce_strength: f32,
     pub shake_frequency: f32,
     pub fall_distance_px: f32,
     pub char_stagger_ms: f32,
-    pub scramble_exit_enabled: bool,
     pub scramble_freq_hz: f32,
     pub post_sing_linger_ms: i32,
     pub max_concurrent_lines: i32,
@@ -37,14 +35,14 @@ impl Default for MotionConfig {
     fn default() -> Self {
         Self {
             entrance: Entrance::Rise,
-            animation_mode: AnimationMode::FallShake,
+            movement: Movement::Shake,
+            exit: Exit::Fall,
             enter_speed: 1.0,
             exit_speed: 1.0,
             bounce_strength: 1.0,
             shake_frequency: 1.0,
             fall_distance_px: 46.0,
             char_stagger_ms: 28.0,
-            scramble_exit_enabled: true,
             scramble_freq_hz: 12.0,
             post_sing_linger_ms: 1000,
             max_concurrent_lines: 3,
@@ -53,10 +51,11 @@ impl Default for MotionConfig {
 }
 
 impl MotionConfig {
-    fn enter_duration_ms(&self) -> f64 {
+    pub(super) fn enter_duration_ms(&self) -> f64 {
         let duration = match self.entrance {
-            Entrance::Rise => 260.,
+            Entrance::Rise | Entrance::Fade => 260.,
             Entrance::Meteor => 440.,
+            Entrance::Particles => 760.,
         };
         duration / f64::from(self.enter_speed.max(0.25))
     }
@@ -110,6 +109,9 @@ pub struct GlyphState {
     pub halo_opacity: f32,
     pub is_scrambled: bool,
     pub scramble_char: char,
+    pub enter_progress: f32,
+    pub exit_progress: f32,
+    pub glyph_opacity: f32,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -693,8 +695,11 @@ fn glyph_timing(
     let total_exit_duration_ms = (item.visible_end_ms - item.hold_end_ms).max(1.0);
     let active_span = (item.hold_end_ms - line.start_ms).max(150.0);
 
-    let mut enter_start_ms = line.start_ms;
-    if cfg.animation_mode != AnimationMode::Classic {
+    let enter_start_ms = if line.is_enhanced_lrc && !is_secondary {
+        let (word_start, _) = get_primary_glyph_timing(line, glyph_index);
+        let max_safe = (item.hold_end_ms - enter_duration_ms - 40.0).max(line.start_ms);
+        word_start.clamp(line.start_ms, max_safe)
+    } else {
         let max_cascade_span = (active_span * 0.48).clamp(120.0, 1400.0);
         let step_ms = if total_glyphs > 1 {
             (f64::from(cfg.char_stagger_ms) / f64::from(cfg.enter_speed.max(0.25)))
@@ -702,27 +707,11 @@ fn glyph_timing(
         } else {
             0.0
         };
-        let linear_start = line.start_ms + glyph_index as f64 * step_ms;
-        if line.is_enhanced_lrc && !is_secondary {
-            let (word_start, _) = get_primary_glyph_timing(line, glyph_index);
-            let max_safe = (item.hold_end_ms - enter_duration_ms - 40.0).max(line.start_ms);
-            enter_start_ms = word_start.clamp(line.start_ms, max_safe);
-        } else {
-            enter_start_ms = linear_start;
-        }
-    }
-
-    let mut exit_start_ms = item.hold_end_ms;
-    let mut exit_duration_ms = total_exit_duration_ms;
-    if cfg.animation_mode != AnimationMode::Classic {
-        let ratio = if total_glyphs > 1 {
-            glyph_index as f64 / (total_glyphs - 1) as f64
-        } else {
-            0.0
-        };
-        exit_start_ms = item.hold_end_ms + ratio * 0.38 * total_exit_duration_ms;
-        exit_duration_ms = (total_exit_duration_ms * 0.62).max(1.0);
-    }
+        line.start_ms + glyph_index as f64 * step_ms
+    };
+    let ratio = glyph_index as f64 / total_glyphs.saturating_sub(1).max(1) as f64;
+    let exit_start_ms = item.hold_end_ms + ratio * 0.38 * total_exit_duration_ms;
+    let exit_duration_ms = (total_exit_duration_ms * 0.62).max(1.0);
 
     GlyphTiming {
         enter_start_ms,
@@ -784,8 +773,6 @@ pub fn evaluate<'a>(
                 .min(line.end_ms)
                 .max(line.start_ms + 300.0)
         };
-        // Every line exits on its own: one second after singing ends, not when a
-        // later line arrives or after a long fixed display cap.
         let hold_end = (sing_end + linger).max(line.start_ms + 250.0);
         let visible_end = hold_end + exit_dur;
         if position_ms < visible_end {
@@ -813,10 +800,9 @@ pub fn hold_phase(active: &[ActiveLine], position_ms: f64, cfg: &MotionConfig) -
     })
 }
 
-/// True while every active line is holding with no shake motion, so redrawing the
-/// same frame would be wasted work.
 pub fn hold_is_static(active: &[ActiveLine], position_ms: f64, cfg: &MotionConfig) -> bool {
-    cfg.shake_frequency <= 0.0 && hold_phase(active, position_ms, cfg)
+    (cfg.shake_frequency <= 0. || cfg.movement == Movement::Still)
+        && hold_phase(active, position_ms, cfg)
 }
 
 #[inline]
@@ -838,6 +824,93 @@ fn hash_unit(seed: u32, idx: usize, salt: u64) -> f32 {
 #[inline]
 fn hash_signed(seed: u32, idx: usize, salt: u64) -> f32 {
     hash_unit(seed, idx, salt) * 2.0 - 1.0
+}
+
+fn particle_unit(
+    seed: u64,
+    glyph_index: usize,
+    particle_index: usize,
+    secondary: bool,
+    salt: u64,
+) -> f32 {
+    let lane = if secondary {
+        0xD6E8_FEB8_6659_FD93
+    } else {
+        0xA076_1D64_78BD_642F
+    };
+    let key = seed
+        ^ lane
+        ^ (glyph_index as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ (particle_index as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    let value = split_mix64(key ^ salt);
+    ((value >> 40) & 0xFF_FFFF) as f32 / 16_777_215.0
+}
+
+/// Stateless particle trajectory around one glyph target, in em units.
+///
+/// `entering` reassembles particles from a loose cloud toward the glyph.
+/// Leaving particles start at the glyph and drift away with the wind.
+pub(super) fn particle_motion(
+    seed: u64,
+    glyph_index: usize,
+    particle_index: usize,
+    entering: bool,
+    progress: f32,
+    secondary: bool,
+) -> (f32, f32, f32, f32) {
+    let progress = progress.clamp(0.0, 1.0);
+    let lane_scale = if secondary { 0.72 } else { 1.0 };
+    let base_radius = (0.026
+        + particle_unit(seed, glyph_index, particle_index, secondary, 1) * 0.026)
+        * lane_scale;
+    if entering {
+        if progress >= 1.0 {
+            return (0., 0., 0., base_radius);
+        }
+        let delay = particle_unit(seed, glyph_index, particle_index, secondary, 2) * 0.24;
+        let local = ((progress - delay) / (1.0 - delay)).clamp(0.0, 1.0);
+        let remaining = (1.0 - local).powi(3);
+        let distance = (0.9 + particle_unit(seed, glyph_index, particle_index, secondary, 3) * 2.0)
+            * lane_scale;
+        let angle =
+            particle_unit(seed, glyph_index, particle_index, secondary, 4) * std::f32::consts::TAU;
+        let (sin_angle, cos_angle) = angle.sin_cos();
+        let swirl = (local * std::f32::consts::PI * 1.5
+            + particle_unit(seed, glyph_index, particle_index, secondary, 5)
+                * std::f32::consts::TAU)
+            .sin()
+            * (0.25 + particle_unit(seed, glyph_index, particle_index, secondary, 6) * 0.35)
+            * remaining;
+        let offset_x = (cos_angle * distance - sin_angle * swirl) * remaining;
+        let offset_y = (sin_angle * distance + cos_angle * swirl) * remaining;
+        let opacity = (0.12 + 0.88 * smoothstep(0.0, 0.32, f64::from(local)) as f32)
+            * (1.0 - smoothstep(0.78, 1.0, f64::from(progress)) as f32);
+        let radius = base_radius * (1.25 - 0.25 * local);
+        (offset_x, offset_y, opacity, radius)
+    } else {
+        if progress <= 0.0 {
+            return (0., 0., 1., base_radius);
+        }
+        let delay = particle_unit(seed, glyph_index, particle_index, secondary, 7) * 0.20;
+        let local = ((progress - delay) / (1.0 - delay)).clamp(0.0, 1.0);
+        let travel = local.powf(1.65);
+        let distance = (1.8 + particle_unit(seed, glyph_index, particle_index, secondary, 8) * 3.2)
+            * lane_scale;
+        let angle = -0.48
+            + (particle_unit(seed, glyph_index, particle_index, secondary, 9) * 2.0 - 1.0) * 0.76;
+        let (sin_angle, cos_angle) = angle.sin_cos();
+        let flutter = (local * 5.5
+            + particle_unit(seed, glyph_index, particle_index, secondary, 10)
+                * std::f32::consts::TAU)
+            .sin()
+            * (0.25 + particle_unit(seed, glyph_index, particle_index, secondary, 11) * 0.35)
+            * local;
+        let offset_x = cos_angle * distance * travel - sin_angle * flutter;
+        let offset_y = sin_angle * distance * travel + cos_angle * flutter + local * local * 0.35;
+        let opacity = 1.0 - smoothstep(0.12, 1.0, f64::from(local)) as f32;
+        let radius = base_radius * (1.0 - 0.28 * local);
+        (offset_x, offset_y, opacity, radius)
+    }
 }
 
 fn smoothstep(edge0: f64, edge1: f64, x: f64) -> f64 {
@@ -897,7 +970,11 @@ pub(super) fn glyph_state_with_noise(
     let exit_p = ((position_ms - timing.exit_start_ms) / timing.exit_duration_ms).clamp(0.0, 1.0);
 
     if enter_p <= 0.001 || exit_p >= 0.999 {
-        return GlyphState::default();
+        return GlyphState {
+            enter_progress: enter_p as f32,
+            exit_progress: exit_p as f32,
+            ..Default::default()
+        };
     }
 
     let seed = line.deterministic_seed;
@@ -913,118 +990,93 @@ pub(super) fn glyph_state_with_noise(
     } = *noise;
 
     let sec_scale = if is_secondary { 0.65 } else { 1.0 };
-    let bounce = if cfg.shake_frequency > 0.0 {
-        cfg.bounce_strength * sec_scale
+    let particle_enter = cfg.entrance == Entrance::Particles;
+    state.enter_progress = enter_p as f32;
+    state.exit_progress = exit_p as f32;
+    let mut entry_envelope = if particle_enter { 1.0 } else { enter_ease };
+    let mut entry_glyph = if particle_enter {
+        smoothstep(0.72, 1.0, enter_p) as f32
     } else {
-        0.0
+        enter_ease
     };
-    let shake_freq = cfg.shake_frequency.clamp(0.0, 3.0);
-    let time_sec = (position_ms * 0.001) as f32;
-    let hold_weight = (enter_p * (1.0 - exit_p)) as f32;
-
-    match cfg.animation_mode {
-        AnimationMode::Classic => {
-            state.offset_y = (1.0 - enter_ease) * -10.0;
-            if bounce != 0.0 {
-                state.offset_y += (time_sec * 4.2 * shake_freq + glyph_index as f32 * 0.45).sin()
-                    * 2.2
-                    * bounce
-                    * hold_weight;
-            }
-            state.offset_y += exit_p as f32 * 14.0;
-            state.scale = 0.94 + 0.06 * enter_ease;
-            state.opacity = enter_ease * (1.0 - smoothstep(0.0, 1.0, exit_p) as f32);
-        }
-        AnimationMode::RippleWave => {
-            state.offset_y = (1.0 - enter_ease) * 16.0;
-            if bounce != 0.0 {
-                state.offset_y += (time_sec * 5.8 * shake_freq - glyph_index as f32 * 0.52).sin()
-                    * 6.2
-                    * bounce
-                    * hold_weight;
-            }
-            state.offset_y -= exit_p as f32 * 6.0;
-            state.scale = (0.78 + 0.22 * enter_ease) * (1.0 - 0.12 * exit_p as f32);
-            state.opacity = enter_ease * (1.0 - smoothstep(0.05, 1.0, exit_p) as f32);
-        }
-        AnimationMode::RippleShake => {
-            state.scale = (0.72 + 0.28 * enter_ease) * (1.0 - 0.14 * exit_p as f32);
-            state.offset_y = (1.0 - enter_ease) * 8.0;
-            if bounce != 0.0 {
-                let jitter_x = ((time_sec * 22.0 * shake_freq + ph1).sin()
-                    + 0.6 * (time_sec * 37.0 * shake_freq + ph2).cos())
-                    * 1.45;
-                let jitter_y = ((time_sec * 29.0 * shake_freq + ph3).cos()
-                    + 0.6 * (time_sec * 43.0 * shake_freq + ph4).sin())
-                    * 1.45;
-                state.offset_x = jitter_x * bounce * hold_weight;
-                state.offset_y += jitter_y * bounce * hold_weight;
-                state.rotation_deg =
-                    (time_sec * 18.0 * shake_freq + ph1).sin() * 1.5 * bounce * hold_weight;
-            }
-            state.opacity = enter_ease * (1.0 - smoothstep(0.05, 1.0, exit_p) as f32);
-        }
-        AnimationMode::FallWave => {
-            state.offset_y = (1.0 - enter_ease) * 16.0;
-            if bounce != 0.0 {
-                state.offset_y += (time_sec * 5.8 * shake_freq - glyph_index as f32 * 0.52).sin()
-                    * 6.0
-                    * bounce
-                    * hold_weight;
-            }
-            let ex = exit_p as f32;
-            state.offset_y += ex * ex * cfg.fall_distance_px * sec_scale;
-            state.offset_x += h_drift * 10.0 * ex * sec_scale;
-            state.rotation_deg = h_rot_sign * (6.0 + 12.0 * h_rot_mag) * ex;
-            state.scale = (0.78 + 0.22 * enter_ease) * (1.0 - 0.08 * ex);
-            state.opacity = enter_ease * (1.0 - smoothstep(0.25, 1.0, exit_p) as f32);
-        }
-        AnimationMode::FallShake => {
-            let punch = 0.08 * (enter_p as f32 * std::f32::consts::PI).sin();
-            state.scale = 0.70 + 0.30 * enter_ease + punch;
-            if cfg.entrance == Entrance::Rise {
-                state.offset_y = (1.0 - enter_ease) * 10.0;
-            }
-            if bounce != 0.0 {
-                let jitter_x = ((time_sec * 21.0 * shake_freq + ph1).sin()
-                    + 0.65 * (time_sec * 35.0 * shake_freq + ph2).cos())
-                    * 1.55;
-                let jitter_y = ((time_sec * 27.0 * shake_freq + ph3).cos()
-                    + 0.65 * (time_sec * 41.0 * shake_freq + ph4).sin())
-                    * 1.55;
-                state.offset_x = jitter_x * bounce * hold_weight;
-                state.offset_y += jitter_y * bounce * hold_weight;
-                state.rotation_deg =
-                    (time_sec * 16.0 * shake_freq + ph2).sin() * 1.8 * bounce * hold_weight;
-            }
-            let ex = exit_p as f32;
-            state.offset_y += ex * ex * cfg.fall_distance_px * sec_scale;
-            state.offset_x += h_drift * 14.0 * ex * sec_scale;
-            state.rotation_deg += h_rot_sign * (8.0 + 18.0 * h_rot_mag) * ex;
-            state.scale *= 1.0 - 0.08 * ex;
-            state.opacity = enter_ease * (1.0 - smoothstep(0.28, 1.0, exit_p) as f32);
-            if cfg.entrance == Entrance::Meteor && enter_p < 1.0 {
-                let remaining = 1. - enter_p as f32;
-                let distance = remaining * remaining;
-                let dx = METEOR_DRIFT * h_drift;
-                let dy = -METEOR_HEIGHT * (0.65 + 0.35 * h_rot_mag);
-                state.offset_x += dx * distance;
-                state.offset_y += dy * distance;
-                state.rotation_deg += h_drift * 22. * distance;
-                state.trail = (dx * remaining * 0.06, dy * remaining * 0.06);
-                state.opacity *= smoothstep(0., 0.16, enter_p) as f32;
+    if enter_p < 1. {
+        match cfg.entrance {
+            Entrance::Fade | Entrance::Particles => {}
+            Entrance::Rise | Entrance::Meteor => {
+                let punch = 0.08 * (enter_p as f32 * std::f32::consts::PI).sin();
+                state.scale = 0.70 + 0.30 * enter_ease + punch;
+                if cfg.entrance == Entrance::Rise {
+                    state.offset_y = (1.0 - enter_ease) * 10.0;
+                } else {
+                    let remaining = 1. - enter_p as f32;
+                    let distance = remaining * remaining;
+                    let dx = METEOR_DRIFT * h_drift;
+                    let dy = -METEOR_HEIGHT * (0.65 + 0.35 * h_rot_mag);
+                    state.offset_x = dx * distance;
+                    state.offset_y = dy * distance;
+                    state.rotation_deg = h_drift * 22. * distance;
+                    state.trail = (dx * remaining * 0.06, dy * remaining * 0.06);
+                    let fade = smoothstep(0., 0.16, enter_p) as f32;
+                    entry_envelope *= fade;
+                    entry_glyph *= fade;
+                }
             }
         }
     }
 
-    if is_secondary {
-        state.opacity *= 0.92;
-        state.halo_opacity = 0.85;
+    let movement = if cfg.shake_frequency > 0. {
+        cfg.movement
     } else {
-        state.halo_opacity = 1.0;
+        Movement::Still
+    };
+    let amplitude = cfg.bounce_strength * sec_scale * (enter_p * (1. - exit_p)) as f32;
+    let time = (position_ms * 0.001) as f32 * cfg.shake_frequency.clamp(0.0, 3.0);
+    match movement {
+        Movement::Still => {}
+        Movement::Wave => {
+            state.offset_y += (time * 5.8 - glyph_index as f32 * 0.52).sin() * 6.0 * amplitude;
+        }
+        Movement::Shake => {
+            let jitter_x = (time * 21.0 + ph1).sin() + 0.65 * (time * 35.0 + ph2).cos();
+            let jitter_y = (time * 27.0 + ph3).cos() + 0.65 * (time * 41.0 + ph4).sin();
+            state.offset_x += jitter_x * 1.55 * amplitude;
+            state.offset_y += jitter_y * 1.55 * amplitude;
+            state.rotation_deg += (time * 16.0 + ph2).sin() * 1.8 * amplitude;
+        }
     }
 
-    if cfg.scramble_exit_enabled && exit_p > 0.08 && exit_p < 0.92 {
+    let mut exit_envelope = 1.0;
+    let mut exit_glyph = 1.0;
+    if exit_p > 0. {
+        let progress = exit_p as f32;
+        match cfg.exit {
+            Exit::Fall => {
+                state.offset_y += progress * progress * cfg.fall_distance_px * sec_scale;
+                state.offset_x += h_drift * 14.0 * progress * sec_scale;
+                state.rotation_deg += h_rot_sign * (8.0 + 18.0 * h_rot_mag) * progress;
+                state.scale *= 1.0 - 0.08 * progress;
+                let fade = 1.0 - smoothstep(0.28, 1.0, exit_p) as f32;
+                exit_envelope = fade;
+                exit_glyph = fade;
+            }
+            Exit::Fade | Exit::Rise => {
+                let fade = smoothstep(0., 1., exit_p) as f32;
+                if cfg.exit == Exit::Rise {
+                    state.offset_y -= fade * cfg.fall_distance_px * sec_scale;
+                }
+                exit_envelope = 1. - fade;
+                exit_glyph = 1. - fade;
+            }
+            Exit::Particles => {
+                exit_glyph = 1.0 - smoothstep(0., 0.28, exit_p) as f32;
+            }
+        }
+    }
+
+    let lane_alpha = if is_secondary { 0.92 } else { 1.0 };
+    state.halo_opacity = if is_secondary { 0.85 } else { 1.0 };
+
+    if cfg.exit == Exit::Fall && exit_p > 0.08 && exit_p < 0.92 {
         let freq = cfg.scramble_freq_hz.clamp(4.0, 30.0);
         let bucket = (position_ms.max(0.0) * f64::from(freq) / 1000.0).floor() as u64;
         let mix = split_mix64(
@@ -1037,7 +1089,8 @@ pub(super) fn glyph_state_with_noise(
         state.scramble_char = SCRAMBLE_CHARSET[(mix % SCRAMBLE_CHARSET.len() as u64) as usize];
     }
 
-    state.opacity = state.opacity.clamp(0.0, 1.0);
+    state.opacity = (entry_envelope * exit_envelope * lane_alpha).clamp(0.0, 1.0);
+    state.glyph_opacity = (entry_glyph * exit_glyph * lane_alpha).clamp(0.0, 1.0);
     state.scale = state.scale.clamp(0.25, 2.0);
     state
 }
@@ -1045,6 +1098,191 @@ pub(super) fn glyph_state_with_noise(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn particle_paths_are_deterministic_bounded_and_wind_driven() {
+        let mut furthest_in: f32 = 0.;
+        let mut furthest_out: f32 = 0.;
+        let mut min_x: f32 = 0.;
+        let mut max_x: f32 = 0.;
+        let mut min_y: f32 = 0.;
+        let mut max_y: f32 = 0.;
+        for seed in [7_u64, 0xA58F_19C3] {
+            for glyph in 0..4 {
+                for particle in 0..PARTICLES_PER_GLYPH {
+                    for step in 0..=20 {
+                        let progress = step as f32 / 20.;
+                        let entering =
+                            particle_motion(seed, glyph, particle, true, progress, false);
+                        assert_eq!(
+                            entering,
+                            particle_motion(seed, glyph, particle, true, progress, false)
+                        );
+                        assert!((0.0..=1.0).contains(&entering.2));
+                        assert!(entering.3 > 0.);
+                        furthest_in = furthest_in.max(entering.0.hypot(entering.1));
+                        let leaving =
+                            particle_motion(seed, glyph, particle, false, progress, false);
+                        assert_eq!(
+                            leaving,
+                            particle_motion(seed, glyph, particle, false, progress, false)
+                        );
+                        assert!((0.0..=1.0).contains(&leaving.2));
+                        assert!(leaving.3 > 0.);
+                        furthest_out = furthest_out.max(leaving.0.hypot(leaving.1));
+                        min_x = min_x.min(leaving.0);
+                        max_x = max_x.max(leaving.0);
+                        min_y = min_y.min(leaving.1);
+                        max_y = max_y.max(leaving.1);
+                    }
+                }
+            }
+        }
+        assert!(furthest_in > 1.5 && furthest_in <= PARTICLE_MAX_IN_EM);
+        assert!(furthest_out > 2.0 && furthest_out <= PARTICLE_MAX_OUT_EM);
+        assert!(max_x > 2.0 && max_x <= PARTICLE_MAX_OUT_RIGHT_EM);
+        assert!(min_x >= -PARTICLE_MAX_OUT_LEFT_EM);
+        assert!(min_y >= -PARTICLE_MAX_OUT_UP_EM);
+        assert!(max_y > 0.5 && max_y <= PARTICLE_MAX_OUT_DOWN_EM);
+    }
+
+    #[test]
+    fn particles_reassemble_from_cloud_and_leave_on_the_wind() {
+        let seed = 0x1234_5678_9ABC_DEF0;
+        let start = particle_motion(seed, 3, 5, true, 0., false);
+        assert!(start.0.hypot(start.1) > 1.5);
+        assert!(start.2 < 0.2);
+        let landed = particle_motion(seed, 3, 5, true, 1., false);
+        assert_eq!((landed.0, landed.1), (0., 0.));
+        assert!(landed.2 < 0.01);
+        let held = particle_motion(seed, 3, 5, false, 0., false);
+        assert_eq!(held, (0., 0., 1., landed.3));
+        let middle = particle_motion(seed, 3, 5, false, 0.5, false);
+        assert!(middle.0 > 0.3);
+        assert!(middle.2 > 0. && middle.2 < 1.);
+        let gone = particle_motion(seed, 3, 5, false, 1., false);
+        assert!(gone.0 > 1.);
+        assert!(gone.2 < 0.01 && gone.3 < landed.3);
+        let small = particle_motion(seed, 3, 5, true, 0.5, true);
+        assert!(small.3 < particle_motion(seed, 3, 5, true, 0.5, false).3);
+    }
+
+    #[test]
+    fn particle_stages_preserve_an_envelope_and_crossfade_the_glyph() {
+        let doc = parse_lrc("[00:00.00]Air\n[00:03.00]Sky");
+        let cfg = MotionConfig {
+            entrance: Entrance::Particles,
+            movement: Movement::Still,
+            shake_frequency: 0.,
+            exit: Exit::Particles,
+            ..Default::default()
+        };
+        assert_eq!(cfg.enter_duration_ms(), 760.);
+        let item = evaluate(&doc, 0., &cfg)[0];
+        let entering = glyph_state(380., &item, &cfg, 0, 3, false);
+        assert!((entering.enter_progress - 0.5).abs() < 0.01);
+        assert_eq!(entering.opacity, 1.0);
+        assert_eq!(entering.glyph_opacity, 0.0);
+        let landed = glyph_state(760., &item, &cfg, 0, 3, false);
+        assert_eq!(landed.enter_progress, 1.0);
+        assert_eq!(landed.glyph_opacity, 1.0);
+        let leaving = glyph_state(item.hold_end_ms + 500., &item, &cfg, 0, 3, false);
+        assert!(leaving.exit_progress > 0. && leaving.exit_progress < 1.);
+        assert_eq!(leaving.opacity, 1.0);
+        assert_eq!(leaving.glyph_opacity, 0.0);
+        assert!(!leaving.is_scrambled);
+    }
+
+    #[test]
+    fn mixed_particle_and_classic_stages_keep_their_own_fades() {
+        let doc = parse_lrc("[00:00.00]Air\n[00:03.00]Sky");
+        let meteor = MotionConfig {
+            entrance: Entrance::Meteor,
+            movement: Movement::Still,
+            shake_frequency: 0.,
+            exit: Exit::Particles,
+            ..Default::default()
+        };
+        let item = evaluate(&doc, 0., &meteor)[0];
+        let entering = glyph_state(44., &item, &meteor, 0, 3, false);
+        let expected = ease_out_cubic(0.1) * smoothstep(0., 0.16, 0.1) as f32;
+        assert!(entering.opacity > 0. && entering.opacity < 1.);
+        assert!((entering.opacity - expected).abs() < 0.01);
+        assert!((entering.glyph_opacity - entering.opacity).abs() < 1e-6);
+        let scattering = glyph_state(item.hold_end_ms + 300., &item, &meteor, 0, 3, false);
+        assert_eq!(scattering.opacity, 1.0);
+        assert_eq!(scattering.glyph_opacity, 0.0);
+        assert!(!scattering.is_scrambled);
+
+        for exit in [Exit::Fall, Exit::Rise, Exit::Fade] {
+            let cfg = MotionConfig {
+                entrance: Entrance::Particles,
+                movement: Movement::Still,
+                shake_frequency: 0.,
+                exit,
+                ..Default::default()
+            };
+            let item = evaluate(&doc, 0., &cfg)[0];
+            let assembling = glyph_state(380., &item, &cfg, 0, 3, false);
+            assert_eq!(assembling.opacity, 1.0);
+            assert_eq!(assembling.glyph_opacity, 0.0);
+            let holding = glyph_state(760., &item, &cfg, 0, 3, false);
+            assert_eq!(holding.opacity, 1.0);
+            assert_eq!(holding.glyph_opacity, 1.0);
+            let leaving = glyph_state(item.hold_end_ms + 300., &item, &cfg, 0, 3, false);
+            assert!(leaving.opacity > 0. && leaving.opacity < 1.);
+            assert!((leaving.opacity - leaving.glyph_opacity).abs() < 1e-6);
+            assert_eq!(leaving.is_scrambled, exit == Exit::Fall);
+        }
+    }
+
+    #[test]
+    fn independent_stages_apply_to_both_lyric_lanes() {
+        let doc = parse_lrc("[00:00.00]Air\n[00:03.00]Sky");
+        let cfg = MotionConfig {
+            entrance: Entrance::Fade,
+            movement: Movement::Still,
+            exit: Exit::Rise,
+            ..Default::default()
+        };
+        let active = evaluate(&doc, 800., &cfg);
+        let item = &active[0];
+        let during_hold = item.line.sing_end_ms + 200.;
+        assert!(hold_is_static(&active, 800., &cfg));
+        assert!(hold_is_static(&active, during_hold, &cfg));
+        for secondary in [false, true] {
+            let at = |time| glyph_state(time, item, &cfg, 0, 3, secondary);
+            let entering = at(90.);
+            assert!((0.0..1.0).contains(&entering.opacity));
+            assert!((entering.glyph_opacity - entering.opacity).abs() < 1e-6);
+            assert_eq!((entering.offset_y, entering.scale), (0., 1.));
+            assert_eq!(at(800.).offset_y, 0.);
+            assert_eq!(at(during_hold).offset_y, at(during_hold + 100.).offset_y);
+            let leaving = at(item.hold_end_ms + 350.);
+            assert!(leaving.offset_y < -10. && !leaving.is_scrambled);
+            assert!(leaving.opacity > 0. && leaving.opacity < at(800.).opacity);
+        }
+    }
+
+    #[test]
+    fn static_display_fades_in_place() {
+        let doc = parse_lrc("[00:00.00]Air\n[00:03.00]Sky");
+        let cfg = MotionConfig {
+            movement: Movement::Still,
+            exit: Exit::Fade,
+            ..Default::default()
+        };
+        let active = evaluate(&doc, 800., &cfg);
+        let item = &active[0];
+        assert!(hold_is_static(&active, 800., &cfg));
+        assert!(hold_is_static(&active, item.line.sing_end_ms + 200., &cfg));
+        let fading = glyph_state(item.hold_end_ms + 300., item, &cfg, 0, 3, false);
+        assert_eq!(
+            (fading.offset_x, fading.offset_y, fading.rotation_deg),
+            (0., 0., 0.)
+        );
+        assert!(fading.opacity > 0. && fading.opacity < 1. && !fading.is_scrambled);
+    }
 
     #[test]
     fn meteor_paths_converge_and_preserve_exit() {

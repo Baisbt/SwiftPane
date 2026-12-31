@@ -25,6 +25,10 @@ pub(super) struct Bar {
     surface: Surface,
 }
 
+fn capture_size_allowed(width: i32, height: i32) -> bool {
+    width >= 640 && height >= 320 && i64::from(width) * i64::from(height) <= 4_500_000
+}
+
 impl Bar {
     pub fn new(hwnd: HWND) -> Option<Self> {
         let mut rect = RECT::default();
@@ -42,11 +46,7 @@ impl Bar {
             width: rect.right,
             height: rect.bottom,
         };
-        if pid == 0
-            || bounds.width < 640
-            || bounds.height < 320
-            || bounds.width.saturating_mul(bounds.height) > 8_500_000
-        {
+        if pid == 0 || !capture_size_allowed(bounds.width, bounds.height) {
             return None;
         }
         Some(Self {
@@ -75,7 +75,7 @@ impl Bar {
             }
             GdiFlush().ok().ok()?;
         }
-        let width = rect.right as usize;
+        let width = self.bounds.width as usize;
         let edge = playback_edge(self.surface.pixels(), width)?;
         Some((edge as f64, width as f64))
     }
@@ -310,6 +310,15 @@ mod tests {
         }
         pixels.fill(0x181818);
         assert_eq!(playback_edge(&pixels, width), None);
+    }
+
+    #[test]
+    fn screenshot_capture_rejects_oversized_windows() {
+        assert!(capture_size_allowed(640, 320));
+        assert!(capture_size_allowed(2560, 1600));
+        assert!(!capture_size_allowed(3840, 2160));
+        assert!(!capture_size_allowed(639, 720));
+        assert!(!capture_size_allowed(1280, 319));
     }
 
     #[test]

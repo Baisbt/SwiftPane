@@ -1,9 +1,12 @@
 use super::*;
 use crate::lyrics::{Parameter, Preferences};
-use crate::render::preferences::{Action, H, LEVEL, LYRICS, View, W, level_at, lyric_value_at};
+use crate::render::preferences::{
+    Action, Binding, DISPLAYS, Effect, H, LEVEL, VOLUME, View, W, level_at, lyric_value_at,
+};
 use crate::shortcut::Shortcut;
 const CLASS_NAME: PCWSTR = w!("SwiftPane.Settings.1");
 const STYLE: WINDOW_STYLE = WINDOW_STYLE(WS_CAPTION.0 | WS_SYSMENU.0 | WS_MINIMIZEBOX.0);
+const SETTINGS_SCALE: f32 = 1.044;
 pub(super) struct Settings {
     pub hwnd: HWND,
     host: HWND,
@@ -230,7 +233,7 @@ pub(super) fn show_settings(host: HWND) -> Result<()> {
         GetMonitorInfoW(MonitorFromWindow(host, MONITOR_DEFAULTTONEAREST), &mut info).ok()?;
         let work = info.rcWork;
         let dpi = GetDpiForWindow(host).max(96);
-        let scale = (dpi as f32 / 96. * 1.16)
+        let scale = (dpi as f32 / 96. * SETTINGS_SCALE)
             .min((work.right - work.left - 32) as f32 / W as f32)
             .min((work.bottom - work.top - 90) as f32 / H as f32);
         let mut r = RECT {
@@ -266,7 +269,7 @@ pub(super) fn show_settings(host: HWND) -> Result<()> {
                 view: View {
                     origin,
                     tab: if matches!(origin, Page::Mixer | Page::Outputs) {
-                        2
+                        VOLUME
                     } else {
                         0
                     },
@@ -320,7 +323,11 @@ fn check_version(host: HWND) {
     });
 }
 pub(super) fn recording() -> bool {
-    app(|a| a.settings.as_ref().is_some_and(|s| s.view.recording))
+    app(|a| {
+        a.settings
+            .as_ref()
+            .is_some_and(|s| s.view.recording.is_some())
+    })
 }
 
 pub(super) fn start_lyrics(host: HWND) {
@@ -350,7 +357,12 @@ impl App {
             self.panel.lyrics = next;
             self.panel.notice = None;
             if let Some(sender) = &self.lyric_updates
-                && sender.send(next).is_err()
+                && sender
+                    .send(crate::lyrics::Command {
+                        prefs: next,
+                        preview: false,
+                    })
+                    .is_err()
             {
                 self.panel.lyric_warning = Some("歌词线程已停止，请重新启动 SwiftPane。");
             }
@@ -451,10 +463,10 @@ pub(super) fn reserved_key(id: i32) {
     app(|a| {
         let mut same = id == crate::integration::MIXER_KEY;
         if let Some(s) = a.settings.as_mut() {
-            if s.view.tab == LYRICS {
+            if s.view.recording == Some(Binding::Lyrics) {
                 same = a.lyric_key == Some(id);
             }
-            s.view.recording = false;
+            s.view.recording = None;
         }
         a.panel.notice = Some(if same {
             "已使用此快捷键"
@@ -465,10 +477,10 @@ pub(super) fn reserved_key(id: i32) {
     repaint();
 }
 
-fn bind_shortcut(candidate: std::result::Result<Shortcut, &'static str>) {
+fn bind_shortcut(target: Binding, candidate: std::result::Result<Shortcut, &'static str>) {
     app(|a| {
         let Some(s) = a.settings.as_mut() else { return };
-        s.view.recording = false;
+        s.view.recording = None;
         let key = match candidate {
             Ok(key) => key,
             Err(msg) => {
@@ -476,7 +488,7 @@ fn bind_shortcut(candidate: std::result::Result<Shortcut, &'static str>) {
                 return;
             }
         };
-        if s.view.tab == LYRICS {
+        if target == Binding::Lyrics {
             let host = s.host;
             a.panel.notice = Some(a.set_lyric_key(host, key));
             return;
@@ -530,31 +542,91 @@ fn invoke(hwnd: HWND, action: Action) {
                 a.panel.notice = Some("无法保存更新设置");
             }
         }),
-        Action::RecordShortcut => app(|a| {
+        Action::RecordShortcut(target) => app(|a| {
             if let Some(s) = a.settings.as_mut() {
-                s.view.recording = !s.view.recording;
+                s.view.recording = (s.view.recording != Some(target)).then_some(target);
             }
         }),
-        Action::ResetShortcut => {
-            let lyrics = app(|state| {
-                state
-                    .settings
-                    .as_ref()
-                    .is_some_and(|settings| settings.view.tab == LYRICS)
-            });
-            bind_shortcut(Ok(if lyrics {
-                Shortcut::lyrics()
-            } else {
-                Shortcut::default()
-            }));
-        }
+        Action::ResetShortcut(target) => bind_shortcut(
+            target,
+            Ok(match target {
+                Binding::Lyrics => Shortcut::lyrics(),
+                Binding::Mixer => Shortcut::default(),
+            }),
+        ),
         Action::ToggleLyrics => toggle_lyrics(),
         Action::LyricColor(index) => choose_lyric_color(hwnd, index),
-        Action::LyricEntrance(entrance) => app(|state| {
-            let mut prefs = state.panel.lyrics;
-            if prefs.entrance != entrance {
-                prefs.entrance = entrance;
-                state.apply_lyrics(prefs, true);
+        Action::LyricPage(effects) => app(|state| {
+            if let Some(settings) = state.settings.as_mut() {
+                let view = &mut settings.view;
+                view.effects = effects;
+                view.dropdown = None;
+                view.dropdown_index = None;
+                view.wheel = 0;
+                view.hover = None;
+                view.focus = None;
+            }
+        }),
+        Action::LyricEffect(row) => {
+            app(|state| {
+                let lyrics = state.panel.lyrics;
+                if let Some(settings) = state.settings.as_mut() {
+                    let view = &mut settings.view;
+                    view.dropdown = (view.dropdown != Some(row)).then_some(row);
+                    view.dropdown_index = view.dropdown.and_then(|_| {
+                        Effect::ROWS
+                            .get(row)?
+                            .iter()
+                            .position(|effect| effect.selected(&lyrics))
+                    });
+                    view.hover = None;
+                    view.focus = Some(Action::LyricEffect(row));
+                }
+            });
+            redraw(hwnd);
+        }
+        Action::LyricOption(row, column) => {
+            if let Some(effect) = Effect::ROWS
+                .get(row)
+                .and_then(|choices| choices.get(column))
+                .copied()
+            {
+                app(|state| {
+                    if let Some(settings) = state.settings.as_mut() {
+                        settings.view.dropdown = None;
+                        settings.view.dropdown_index = None;
+                        settings.view.focus = Some(Action::LyricEffect(row));
+                    }
+                    let mut next = state.panel.lyrics;
+                    effect.apply(&mut next);
+                    if next != state.panel.lyrics {
+                        state.apply_lyrics(next, true);
+                    }
+                });
+                redraw(hwnd);
+            }
+        }
+        Action::DismissDropdown => {
+            app(|state| {
+                if let Some(settings) = state.settings.as_mut() {
+                    settings.view.dropdown = None;
+                    settings.view.dropdown_index = None;
+                }
+            });
+            redraw(hwnd);
+        }
+        Action::PreviewLyrics => app(|state| {
+            if state.panel.lyrics.opacity == 0 {
+                state.panel.notice = Some("请先在参数设置中调高不透明度。");
+            } else if !state.lyric_updates.as_ref().is_some_and(|sender| {
+                sender
+                    .send(crate::lyrics::Command {
+                        prefs: state.panel.lyrics,
+                        preview: true,
+                    })
+                    .is_ok()
+            }) {
+                state.panel.notice = Some("歌词服务未启用，无法预览。");
             }
         }),
         Action::LyricDirection(direction) => app(|state| {
@@ -582,7 +654,9 @@ fn invoke(hwnd: HWND, action: Action) {
                     if !matches!(s.view.focus, Some(Action::Tab(_))) {
                         s.view.focus = None;
                     }
-                    s.view.recording = false;
+                    s.view.recording = None;
+                    s.view.dropdown = None;
+                    s.view.dropdown_index = None;
                     s.view.wheel = 0;
                     s.view.tab = index;
                     s.view.hover = None;
@@ -591,7 +665,7 @@ fn invoke(hwnd: HWND, action: Action) {
             unsafe {
                 let _ = KillTimer(Some(hwnd), 1);
             }
-            if index == 3 {
+            if index == DISPLAYS {
                 unsafe {
                     SetTimer(Some(hwnd), 1, 1500, None);
                 }
@@ -653,7 +727,46 @@ fn adjust(hwnd: HWND, action: Action, delta: i32) {
     redraw(hwnd);
 }
 fn displays() -> bool {
-    app(|a| a.settings.as_ref().is_some_and(|s| s.view.tab == 3))
+    app(|a| a.settings.as_ref().is_some_and(|s| s.view.tab == DISPLAYS))
+}
+fn dropdown_open() -> bool {
+    app(|a| {
+        a.settings
+            .as_ref()
+            .is_some_and(|s| s.view.dropdown.is_some())
+    })
+}
+fn close_dropdown() -> bool {
+    app(|a| {
+        let Some(view) = a.settings.as_mut().map(|s| &mut s.view) else {
+            return false;
+        };
+        let open = view.dropdown.take().is_some();
+        view.dropdown_index = None;
+        open
+    })
+}
+fn move_focus(hwnd: HWND, reverse: bool) {
+    app(|a| {
+        if let Some(s) = a.settings.as_mut() {
+            let v = &mut s.view;
+            let mut items: Vec<_> = v
+                .layout()
+                .into_iter()
+                .map(|(i, _)| i)
+                .filter(|i| i.enabled(&a.panel))
+                .collect();
+            if reverse {
+                items.reverse();
+            }
+            let index = items
+                .iter()
+                .position(|i| Some(*i) == v.focus)
+                .map_or(0, |i| (i + 1) % items.len());
+            v.focus = Some(items[index]);
+        }
+    });
+    redraw(hwnd);
 }
 unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     unsafe {
@@ -744,7 +857,9 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             WM_ACTIVATE if wp.0 as u16 == WA_INACTIVE as u16 => {
                 app(|a| {
                     if let Some(s) = a.settings.as_mut() {
-                        s.view.recording = false;
+                        s.view.recording = None;
+                        s.view.dropdown = None;
+                        s.view.dropdown_index = None;
                     }
                 });
                 redraw(hwnd);
@@ -796,7 +911,9 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                         });
                         let step = if matches!(
                             action,
-                            Action::LyricSlider(Parameter::Shake | Parameter::Linger)
+                            Action::LyricSlider(
+                                Parameter::Shake | Parameter::Linger | Parameter::Timing
+                            )
                         ) {
                             1
                         } else {
@@ -814,7 +931,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                         ..Default::default()
                     };
                     let _ = TrackMouseEvent(&mut track);
-                    if hit.is_some() {
+                    if hit.is_some_and(|action| action != Action::DismissDropdown) {
                         let _ = SetCursor(LoadCursorW(None, IDC_HAND).ok());
                     }
                 }
@@ -828,8 +945,8 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                     }
                     v.hover = hit;
                     if msg == WM_LBUTTONDOWN {
-                        if hit != Some(Action::RecordShortcut) {
-                            v.recording = false;
+                        if !matches!(hit, Some(Action::RecordShortcut(_))) {
+                            v.recording = None;
                         }
                         v.down = hit;
                         v.focus = hit.filter(|action| action.is_slider());
@@ -893,13 +1010,75 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 if key == VK_ESCAPE {
                     app(|a| {
                         if let Some(s) = a.settings.as_mut() {
-                            s.view.recording = false;
+                            s.view.recording = None;
                         }
                     });
                     redraw(hwnd);
                 } else if let Some(result) = Shortcut::capture(key) {
-                    bind_shortcut(result);
+                    if let Some(target) = app(|state| state.settings.as_ref()?.view.recording) {
+                        bind_shortcut(target, result);
+                    }
                 }
+            }
+            WM_KEYDOWN
+                if dropdown_open()
+                    && matches!(
+                        VIRTUAL_KEY(wp.0 as u16),
+                        VK_ESCAPE | VK_UP | VK_DOWN | VK_RETURN | VK_SPACE
+                    ) =>
+            {
+                let key = VIRTUAL_KEY(wp.0 as u16);
+                app(|state| {
+                    let Some(row) = state
+                        .settings
+                        .as_ref()
+                        .and_then(|settings| settings.view.dropdown)
+                    else {
+                        return;
+                    };
+                    let len = Effect::ROWS[row].len();
+                    if matches!(key, VK_ESCAPE) {
+                        if let Some(settings) = state.settings.as_mut() {
+                            settings.view.dropdown = None;
+                            settings.view.dropdown_index = None;
+                        }
+                    } else if matches!(key, VK_UP | VK_DOWN) {
+                        if let Some(settings) = state.settings.as_mut() {
+                            let current = settings.view.dropdown_index.unwrap_or(0);
+                            let next = if matches!(key, VK_UP) {
+                                (current + len - 1) % len
+                            } else {
+                                (current + 1) % len
+                            };
+                            settings.view.dropdown_index = Some(next);
+                            settings.view.hover = None;
+                        }
+                    } else {
+                        let column = state
+                            .settings
+                            .as_ref()
+                            .and_then(|settings| settings.view.dropdown_index);
+                        let Some(effect) = column
+                            .and_then(|column| Effect::ROWS[row].get(column))
+                            .copied()
+                        else {
+                            return;
+                        };
+                        if let Some(settings) = state.settings.as_mut() {
+                            settings.view.dropdown = None;
+                            settings.view.dropdown_index = None;
+                        }
+                        let mut next = state.panel.lyrics;
+                        effect.apply(&mut next);
+                        if next != state.panel.lyrics {
+                            state.apply_lyrics(next, true);
+                        }
+                    }
+                });
+                redraw(hwnd);
+            }
+            WM_KEYDOWN if VIRTUAL_KEY(wp.0 as u16) == VK_TAB && close_dropdown() => {
+                move_focus(hwnd, GetKeyState(VK_SHIFT.0 as i32) < 0);
             }
             WM_KEYDOWN => match VIRTUAL_KEY(wp.0 as u16) {
                 VK_ESCAPE => {
@@ -925,26 +1104,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 VK_TAB | VK_DOWN | VK_UP => {
                     let reverse = wp.0 == VK_UP.0 as usize
                         || (wp.0 == VK_TAB.0 as usize && GetKeyState(VK_SHIFT.0 as i32) < 0);
-                    app(|a| {
-                        if let Some(s) = a.settings.as_mut() {
-                            let v = &mut s.view;
-                            let mut items: Vec<_> = v
-                                .layout()
-                                .into_iter()
-                                .map(|(i, _)| i)
-                                .filter(|i| i.enabled(&a.panel))
-                                .collect();
-                            if reverse {
-                                items.reverse();
-                            }
-                            let index = items
-                                .iter()
-                                .position(|i| Some(*i) == v.focus)
-                                .map_or(0, |i| (i + 1) % items.len());
-                            v.focus = Some(items[index]);
-                        }
-                    });
-                    redraw(hwnd);
+                    move_focus(hwnd, reverse);
                 }
                 VK_RETURN | VK_SPACE => {
                     if let Some(act) = app(|a| a.settings.as_ref()?.view.focus) {

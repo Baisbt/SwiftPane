@@ -1,10 +1,18 @@
 use super::engine::{self, ActiveLine, GlyphNoise, LyricLine, MotionConfig, SCRAMBLE_CHARSET};
-use super::{Preferences, layout};
+use super::layout::Bounds;
+use super::overlay::Surface;
+use super::particles::{self, ParticleField, SampleGlyph};
+use super::{Entrance, Exit, Preferences, layout};
 use std::collections::HashMap;
 use windows::{
-    Win32::Graphics::{
-        Direct2D::{Common::*, *},
-        DirectWrite::*,
+    Win32::{
+        Foundation::{E_OUTOFMEMORY, RECT},
+        Graphics::{
+            Direct2D::{Common::*, *},
+            DirectWrite::*,
+            Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM,
+            Gdi::GdiFlush,
+        },
     },
     core::{Result, w},
 };
@@ -50,6 +58,8 @@ pub(super) struct Sheet {
     image: ID2D1Bitmap,
     letters: Vec<Letter>,
     symbols: Vec<Letter>,
+    particles: ParticleField,
+    particle_brush: Option<ID2D1SolidColorBrush>,
 }
 
 impl Typesetter {
@@ -237,22 +247,107 @@ impl Block {
         }
     }
 
-    pub fn rasterize(mut self, target: &ID2D1RenderTarget, prefs: &Preferences) -> Result<Sheet> {
+    pub fn rasterize(
+        mut self,
+        target: &ID2D1DCRenderTarget,
+        prefs: &Preferences,
+        sample_particles: bool,
+    ) -> Result<Sheet> {
         let size = self.pack();
+        if size.width == 0 || size.height == 0 {
+            return Err(windows::core::Error::from(E_OUTOFMEMORY));
+        }
+        let actual = self.letters.len().saturating_sub(SCRAMBLE_CHARSET.len());
+        if !sample_particles {
+            let canvas = unsafe {
+                target.CreateCompatibleRenderTarget(
+                    None,
+                    Some(&size),
+                    None,
+                    D2D1_COMPATIBLE_RENDER_TARGET_OPTIONS_NONE,
+                )?
+            };
+            self.draw_atlas(&canvas, prefs)?;
+            return Ok(Sheet {
+                image: unsafe { canvas.GetBitmap()? },
+                symbols: self.letters.split_off(actual),
+                letters: self.letters,
+                particles: ParticleField::empty(self.em),
+                particle_brush: None,
+            });
+        }
+        let surface = Surface::new(Bounds {
+            left: 0,
+            top: 0,
+            width: size.width as i32,
+            height: size.height as i32,
+        })
+        .ok_or_else(|| windows::core::Error::from(E_OUTOFMEMORY))?;
         unsafe {
-            let canvas = target.CreateCompatibleRenderTarget(
-                None,
-                Some(&size),
-                None,
-                D2D1_COMPATIBLE_RENDER_TARGET_OPTIONS_NONE,
+            let rect = RECT {
+                right: size.width as i32,
+                bottom: size.height as i32,
+                ..Default::default()
+            };
+            target.BindDC(surface.dc, &rect)?;
+            self.draw_atlas(target, prefs)?;
+            let _ = GdiFlush();
+            let image = target.CreateBitmap(
+                size,
+                Some(surface.pixels().as_ptr().cast()),
+                size.width * 4,
+                &D2D1_BITMAP_PROPERTIES {
+                    pixelFormat: D2D1_PIXEL_FORMAT {
+                        format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                        alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                    },
+                    dpiX: 96.,
+                    dpiY: 96.,
+                },
             )?;
+            let (particles, particle_brush) = {
+                let glyphs: Vec<_> = self.letters[..actual]
+                    .iter()
+                    .map(|letter| SampleGlyph {
+                        source: letter.source,
+                        index: letter.index,
+                        secondary: letter.secondary,
+                    })
+                    .collect();
+                let particles =
+                    particles::sample(surface.pixels(), size.width, size.height, &glyphs, self.em);
+                let brush = target
+                    .CreateSolidColorBrush(
+                        &D2D1_COLOR_F {
+                            r: 1.,
+                            g: 1.,
+                            b: 1.,
+                            a: 1.,
+                        },
+                        None,
+                    )
+                    .ok();
+                (particles, brush)
+            };
+            let symbols = self.letters.split_off(actual);
+            Ok(Sheet {
+                image,
+                letters: self.letters,
+                symbols,
+                particles,
+                particle_brush,
+            })
+        }
+    }
+    fn draw_atlas(&self, target: &ID2D1RenderTarget, prefs: &Preferences) -> Result<()> {
+        unsafe {
             let fill = crate::render::gradient(
-                &canvas,
+                target,
                 prefs.gradient_colors(),
                 Vector2::default(),
                 (1., 0.),
             )?;
-            let outline = canvas.CreateSolidColorBrush(
+            let outline = target.CreateSolidColorBrush(
                 &D2D1_COLOR_F {
                     r: 0.025,
                     g: 0.045,
@@ -261,9 +356,10 @@ impl Block {
                 },
                 None,
             )?;
-            canvas.BeginDraw();
-            canvas.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
-            canvas.Clear(Some(&D2D1_COLOR_F::default()));
+            target.BeginDraw();
+            target.SetTransform(&Matrix3x2::identity());
+            target.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+            target.Clear(Some(&D2D1_COLOR_F::default()));
             for (letter, ink) in self.letters.iter().zip(&self.ink) {
                 let source = letter.source;
                 let center = Vector2 {
@@ -294,28 +390,21 @@ impl Block {
                         X: origin.X + horizontal * stroke * 1.75,
                         Y: origin.Y + vertical * stroke * 1.75,
                     };
-                    canvas.DrawTextLayout(halo, &ink.layout, &fill, options);
+                    target.DrawTextLayout(halo, &ink.layout, &fill, options);
                 }
                 for (horizontal, vertical) in [(-1., 0.), (1., 0.), (0., -1.), (0., 1.)] {
                     let border = Vector2 {
                         X: origin.X + horizontal * stroke,
                         Y: origin.Y + vertical * stroke,
                     };
-                    canvas.DrawTextLayout(border, &ink.layout, &outline, options);
+                    target.DrawTextLayout(border, &ink.layout, &outline, options);
                 }
                 fill.SetOpacity(1.);
-                canvas.DrawTextLayout(origin, &ink.layout, &fill, options);
+                target.DrawTextLayout(origin, &ink.layout, &fill, options);
             }
-            canvas.EndDraw(None, None)?;
-            let symbols = self
-                .letters
-                .split_off(self.letters.len() - SCRAMBLE_CHARSET.len());
-            Ok(Sheet {
-                image: canvas.GetBitmap()?,
-                letters: self.letters,
-                symbols,
-            })
+            target.EndDraw(None, None)?;
         }
+        Ok(())
     }
 }
 
@@ -336,7 +425,8 @@ impl Sheet {
         config: &MotionConfig,
     ) {
         let (sine, cosine) = transform.tilt.sin_cos();
-        for letter in &self.letters {
+        let seed = u64::from(item.line.deterministic_seed);
+        for (slot, letter) in self.letters.iter().enumerate() {
             let state = engine::glyph_state_with_noise(
                 position,
                 item,
@@ -347,6 +437,16 @@ impl Sheet {
                 &letter.noise,
             );
             if state.opacity <= 0.004 {
+                continue;
+            }
+            let glyph_opacity = state.glyph_opacity.clamp(0., 1.);
+            let particle_enter = config.entrance == Entrance::Particles
+                && state.enter_progress > 0.
+                && state.enter_progress < 1.;
+            let particle_exit = config.exit == Exit::Particles
+                && state.exit_progress > 0.
+                && state.exit_progress < 1.;
+            if !particle_enter && !particle_exit && glyph_opacity <= 0.004 {
                 continue;
             }
             let mut scale = state.scale * transform.fit;
@@ -384,31 +484,197 @@ impl Sheet {
                 right: half_width,
                 bottom: half_height,
             };
-            unsafe {
-                if state.trail.1 < 0. {
-                    for step in [3., 2., 1.] {
-                        let mut ghost = matrix;
-                        ghost.M31 += state.trail.0 * step * transform.motion_scale;
-                        ghost.M32 += state.trail.1 * step * transform.motion_scale;
-                        target.SetTransform(&ghost);
-                        target.DrawBitmap(
-                            &self.image,
-                            Some(&dest),
-                            state.opacity * (4. - step) * 0.09 * (-state.trail.1 / 6.).min(1.),
-                            D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
-                            Some(&source),
-                        );
-                    }
-                }
-                target.SetTransform(&matrix);
-                target.DrawBitmap(
-                    &self.image,
-                    Some(&dest),
+            if particle_enter && let Some(brush) = &self.particle_brush {
+                particles::draw(
+                    &self.particles,
+                    target,
+                    brush,
+                    slot,
+                    &matrix,
+                    seed,
+                    letter.index,
+                    letter.secondary,
+                    true,
+                    state.enter_progress,
                     state.opacity,
-                    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
-                    Some(&source),
+                );
+            }
+            unsafe {
+                if glyph_opacity > 0.004 {
+                    if state.trail.1 < 0. {
+                        for step in [3., 2., 1.] {
+                            let mut ghost = matrix;
+                            ghost.M31 += state.trail.0 * step * transform.motion_scale;
+                            ghost.M32 += state.trail.1 * step * transform.motion_scale;
+                            target.SetTransform(&ghost);
+                            target.DrawBitmap(
+                                &self.image,
+                                Some(&dest),
+                                glyph_opacity * (4. - step) * 0.09 * (-state.trail.1 / 6.).min(1.),
+                                D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                                Some(&source),
+                            );
+                        }
+                    }
+                    target.SetTransform(&matrix);
+                    target.DrawBitmap(
+                        &self.image,
+                        Some(&dest),
+                        glyph_opacity,
+                        D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                        Some(&source),
+                    );
+                }
+            }
+            if particle_exit && let Some(brush) = &self.particle_brush {
+                particles::draw(
+                    &self.particles,
+                    target,
+                    brush,
+                    slot,
+                    &matrix,
+                    seed,
+                    letter.index,
+                    letter.secondary,
+                    false,
+                    state.exit_progress,
+                    state.opacity,
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    #[test]
+    #[ignore = "Renders bilingual particle frames into hidden DIB surfaces"]
+    fn bilingual_particle_frames_render_and_settle() {
+        let doc = engine::parse_lrc(
+            "[00:00.00]We kept the moon in a paper cup\n[00:00.00]我们把月光装进纸杯\n\
+             [00:03.00]夜風が街の灯を揺らす\n[00:03.00]晚风轻轻摇动万家灯火",
+        );
+        let prefs = Preferences::default();
+        let config = MotionConfig {
+            entrance: Entrance::Particles,
+            exit: Exit::Particles,
+            ..Default::default()
+        };
+        let mut text = Typesetter::new(f32::from(prefs.size)).unwrap();
+        let target = unsafe {
+            let factory: ID2D1Factory =
+                D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None).unwrap();
+            factory
+                .CreateDCRenderTarget(&D2D1_RENDER_TARGET_PROPERTIES {
+                    pixelFormat: D2D1_PIXEL_FORMAT {
+                        format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                        alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                    },
+                    dpiX: 96.,
+                    dpiY: 96.,
+                    ..Default::default()
+                })
+                .unwrap()
+        };
+        let line = &doc.lines[0];
+        let block = text.arrange(line, 1200., line.deterministic_seed).unwrap();
+        let started = Instant::now();
+        let sheet = block.rasterize(&target, &prefs, true).unwrap();
+        let raster_ms = started.elapsed().as_secs_f32() * 1000.;
+        assert!(sheet.particle_brush.is_some());
+        assert!(sheet.letters.iter().any(|letter| letter.secondary));
+        assert!(sheet.particles.len() > 0);
+        assert!(sheet.particles.len() <= 1200);
+        let plain = text
+            .arrange(line, 1200., line.deterministic_seed)
+            .unwrap()
+            .rasterize(&target, &prefs, false)
+            .unwrap();
+        assert_eq!(plain.particles.len(), 0);
+        assert!(plain.particle_brush.is_none());
+
+        let (width, height) = (1440i32, 520i32);
+        let surface = Surface::new(Bounds {
+            left: 0,
+            top: 0,
+            width,
+            height,
+        })
+        .unwrap();
+        let rect = RECT {
+            right: width,
+            bottom: height,
+            ..Default::default()
+        };
+        let transform = Transform {
+            center: Vector2 {
+                X: width as f32 * 0.5,
+                Y: height as f32 * 0.5,
+            },
+            tilt: 0.,
+            fit: 1.,
+            motion_scale: 1.,
+        };
+        let active = engine::evaluate(&doc, 150., &config);
+        let item = *active
+            .iter()
+            .find(|item| item.line.line_index == line.line_index)
+            .unwrap();
+        let render = |position: f64| -> Vec<u32> {
+            unsafe {
+                target.BindDC(surface.dc, &rect).unwrap();
+                target.BeginDraw();
+                target.SetTransform(&Matrix3x2::identity());
+                target.Clear(Some(&D2D1_COLOR_F::default()));
+                sheet.draw(&target, &transform, &item, position, &config);
+                target.EndDraw(None, None).unwrap();
+                let _ = GdiFlush();
+            }
+            surface.pixels().to_vec()
+        };
+        let lit = |pixels: &[u32]| pixels.iter().filter(|pixel| (**pixel >> 24) > 0).count();
+        let entering = render(item.line.start_ms + 130.);
+        let settled = render((item.hold_end_ms - 300.).max(item.line.start_ms + 1800.));
+        let exiting = render(item.hold_end_ms + 300.);
+        let faded = render(item.visible_end_ms + 1.);
+        let frame_started = Instant::now();
+        assert_eq!(
+            settled,
+            render((item.hold_end_ms - 300.).max(item.line.start_ms + 1800.))
+        );
+        let hold_ms = frame_started.elapsed().as_secs_f32() * 1000.;
+        let benchmark = |position: f64, frames: usize| -> f32 {
+            let started = Instant::now();
+            for _ in 0..frames {
+                unsafe {
+                    target.BindDC(surface.dc, &rect).unwrap();
+                    target.BeginDraw();
+                    target.SetTransform(&Matrix3x2::identity());
+                    target.Clear(Some(&D2D1_COLOR_F::default()));
+                    sheet.draw(&target, &transform, &item, position, &config);
+                    target.EndDraw(None, None).unwrap();
+                }
+            }
+            started.elapsed().as_secs_f32() * 1000. / frames as f32
+        };
+        let entry_ms = benchmark(item.line.start_ms + 380., 60);
+        let exit_ms = benchmark(item.hold_end_ms + 300., 60);
+        assert!(lit(&entering) > 0, "entry particles were not visible");
+        assert!(
+            lit(&settled) > 0,
+            "settled bilingual glyphs were not visible"
+        );
+        assert!(lit(&exiting) > 0, "exit particles were not visible");
+        assert_eq!(lit(&faded), 0, "finished line left pixels behind");
+        assert_ne!(entering, settled);
+        assert_ne!(exiting, settled);
+        eprintln!(
+            "particle sheet: {} glyphs, {} particles, raster {raster_ms:.1} ms, 2 hold frames {hold_ms:.1} ms, entry {entry_ms:.2} ms/frame, exit {exit_ms:.2} ms/frame",
+            sheet.letters.len(),
+            sheet.particles.len()
+        );
     }
 }

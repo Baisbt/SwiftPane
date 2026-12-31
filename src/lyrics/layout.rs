@@ -15,13 +15,27 @@ impl Bounds {
             .max(other.top - self.top - self.height)
             .max(self.top - other.top - other.height)
     }
+
+    fn overlap_area(self, other: &Self) -> i64 {
+        let width =
+            (self.left + self.width).min(other.left + other.width) - self.left.max(other.left);
+        let height =
+            (self.top + self.height).min(other.top + other.height) - self.top.max(other.top);
+        i64::from(width.max(0)) * i64::from(height.max(0))
+    }
 }
 
-pub(super) fn place(
+#[cfg(test)]
+fn place(work: (i32, i32), size: (i32, i32), seed: u32, occupied: &[Bounds]) -> Option<Bounds> {
+    place_avoiding(work, size, seed, occupied, &[])
+}
+
+pub(super) fn place_avoiding(
     work: (i32, i32),
     size: (i32, i32),
     seed: u32,
     occupied: &[Bounds],
+    avoid: &[Bounds],
 ) -> Option<Bounds> {
     let short = work.0.min(work.1);
     let edge = (short / 45).max(2);
@@ -31,8 +45,9 @@ pub(super) fn place(
         return None;
     }
     let gap = (short / 40).max(8);
-    let mut best = None;
-    let mut distance = gap - 1;
+    let spread = (short / 8).max(gap);
+    let mut clear_best: Option<(i32, Bounds)> = None;
+    let mut overlap_best: Option<(i64, i32, Bounds)> = None;
     let mut consider = |left: i32, top: i32| {
         let candidate = Bounds {
             left: left.clamp(edge, max_left),
@@ -45,11 +60,22 @@ pub(super) fn place(
             .map(|other| candidate.clearance(other))
             .min()
             .unwrap_or(i32::MAX);
-        if clearance > distance {
-            distance = clearance;
-            best = Some(candidate);
+        let overlap: i64 = avoid
+            .iter()
+            .map(|other| candidate.overlap_area(other))
+            .sum();
+        if clearance >= gap {
+            if overlap == 0 {
+                if clearance > clear_best.map_or(i32::MIN, |(distance, _)| distance) {
+                    clear_best = Some((clearance, candidate));
+                }
+            } else if overlap_best.is_none_or(|(area, distance, _)| {
+                overlap < area || (overlap == area && clearance > distance)
+            }) {
+                overlap_best = Some((overlap, clearance, candidate));
+            }
         }
-        (clearance >= short / 8 && clearance >= gap).then_some(candidate)
+        (overlap == 0 && clearance >= spread).then_some(candidate)
     };
     let mut random = u64::from(seed);
     let mut coordinate = |limit: i32| {
@@ -61,16 +87,22 @@ pub(super) fn place(
             return Some(bounds);
         }
     }
-    for left in
-        std::iter::once(edge).chain(occupied.iter().map(|rect| rect.left + rect.width + gap))
-    {
-        for top in
-            std::iter::once(edge).chain(occupied.iter().map(|rect| rect.top + rect.height + gap))
-        {
+    let mut lefts = vec![edge];
+    let mut tops = vec![edge];
+    for rect in occupied.iter().chain(avoid) {
+        lefts.push(rect.left + rect.width + gap);
+        lefts.push(rect.left - size.0);
+        tops.push(rect.top + rect.height + gap);
+        tops.push(rect.top - size.1);
+    }
+    for &left in &lefts {
+        for &top in &tops {
             consider(left, top);
         }
     }
-    best
+    clear_best
+        .map(|(_, bounds)| bounds)
+        .or_else(|| overlap_best.map(|(_, _, bounds)| bounds))
 }
 
 pub(super) fn row_break(letters: &[(char, f32)], max_width: f32) -> usize {
@@ -135,6 +167,47 @@ mod tests {
         let first = place(work, size, 1, &[]).unwrap();
         assert!(place(work, size, 2, &[first]).is_none());
         assert!(place(work, (920, 100), 3, &[]).is_none());
+    }
+
+    #[test]
+    fn soft_obstacles_are_avoided_without_changing_plain_layout() {
+        let work = (1920, 1032);
+        let size = (540, 160);
+        for seed in 0..80 {
+            let base = place(work, size, seed, &[]).unwrap();
+            assert_eq!(place_avoiding(work, size, seed, &[], &[]), Some(base));
+            let obstacle = Bounds {
+                left: base.left + base.width / 2 - 60,
+                top: base.top + base.height / 2 - 60,
+                width: 120,
+                height: 120,
+            };
+            let placed = place_avoiding(work, size, seed, &[], &[obstacle]).unwrap();
+            assert_eq!(placed.overlap_area(&obstacle), 0);
+            assert_ne!(placed, base);
+            assert!(placed.left >= 0 && placed.top >= 0);
+            assert!(placed.left + placed.width <= work.0 && placed.top + placed.height <= work.1);
+        }
+    }
+
+    #[test]
+    fn saturated_obstacles_fall_back_to_minimum_overlap_without_stacking() {
+        let work = (800, 550);
+        let size = (300, 100);
+        let blocked = Bounds {
+            left: 0,
+            top: 0,
+            width: work.0,
+            height: work.1,
+        };
+        let placed = place_avoiding(work, size, 7, &[], &[blocked]).unwrap();
+        assert!(placed.overlap_area(&blocked) > 0);
+
+        let first = place(work, size, 1, &[]).unwrap();
+        let second = place_avoiding(work, size, 2, &[first], &[blocked]).unwrap();
+        assert!(second.clearance(&first) >= (work.0.min(work.1) / 40).max(8));
+        let dense = place((800, 550), (720, 350), 1, &[]).unwrap();
+        assert!(place_avoiding((800, 550), (720, 350), 2, &[dense], &[blocked]).is_none());
     }
 
     #[test]

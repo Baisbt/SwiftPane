@@ -201,7 +201,7 @@ use windows::{
 };
 
 pub const SIDE: u32 = 156;
-pub type Art = Arc<[u8]>;
+pub type Art = Arc<Vec<u8>>;
 
 // A new title can arrive with the previous thumbnail. Verify even a successful
 // decode during the first seconds, then return to the normal cache lifetime.
@@ -279,7 +279,7 @@ fn rounded(mut pixels: Vec<u8>) -> Art {
             *channel = (*channel as f32 * alpha).round() as u8;
         }
     }
-    pixels.into()
+    Arc::new(pixels)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -443,7 +443,9 @@ fn active_artwork() {
         let media = Media::watching(0).unwrap();
         assert!(media.manager_token.is_some());
         let track = media.read();
-        if track.is_some() { assert!(media.watched.borrow().is_some()); }
+        if track.is_some() {
+            assert!(media.watched.borrow().is_some());
+        }
         println!(
             "active session: {}, artwork: {}, thumbnail: {}",
             track.is_some(),
@@ -469,4 +471,12 @@ fn browser_badges_require_site_metadata() {
         assert_eq!(art[3], 0);
         assert_eq!(art[(78 * 156 + 78) * 4 + 3], 255);
     }
+}
+
+#[test]
+fn rounded_reuses_decoded_pixel_storage() {
+    let pixels = vec![0u8; (SIDE * SIDE * 4) as usize];
+    let address = pixels.as_ptr();
+    let art = rounded(pixels);
+    assert!(std::ptr::eq(art.as_ptr(), address));
 }

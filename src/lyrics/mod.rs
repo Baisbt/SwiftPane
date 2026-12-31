@@ -4,8 +4,8 @@
 //! While playing, the lyric clock interpolates `Position + (now - LastUpdatedTime) * rate`
 //! so it advances with the music. Pausing plays the current lines' exit animation and then
 //! hides them; resuming or seeking re-anchors to the real position. Track changes reload lyrics.
-//! Animation runs at about 25 fps for entry/exit and 20 fps while shaking;
-//! static holds skip redraws, and idle loops sleep.
+//! Entry, exit and active movement target 120 fps; static holds skip redraws,
+//! high-resolution timer precision is scoped to animation, and idle loops sleep.
 
 mod config;
 mod engine;
@@ -13,6 +13,7 @@ mod krc;
 mod layout;
 mod netease;
 mod overlay;
+mod particles;
 mod player;
 mod progress;
 mod qq;
@@ -20,7 +21,7 @@ mod soda;
 mod source;
 mod text;
 
-pub(crate) use config::{Direction, Entrance, Parameter, Preferences};
+pub(crate) use config::{Direction, Entrance, Exit, Movement, Parameter, Preferences};
 
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -28,6 +29,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use windows::Media::Control::GlobalSystemMediaTransportControlsSession as Session;
 use windows::Media::Control::GlobalSystemMediaTransportControlsSessionManager as SessionManager;
 use windows::Media::Control::GlobalSystemMediaTransportControlsSessionPlaybackStatus as PlaybackStatus;
+use windows::Win32::Media::{timeBeginPeriod, timeEndPeriod};
 use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize};
 use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, TranslateMessage,
@@ -37,15 +39,78 @@ use engine::{ActiveLine, LyricDocument, MotionConfig};
 use overlay::Overlay;
 use player::Player;
 
-const FPS_INTERVAL_MS: u64 = 40;
-const HOLD_INTERVAL_MS: u64 = 50;
-const STATIC_INTERVAL_MS: u64 = 100;
-const IDLE_INTERVAL_MS: u64 = 200;
+const ANIMATION_HZ: u32 = 120;
+const ANIMATION_INTERVAL: Duration = Duration::from_nanos(1_000_000_000 / ANIMATION_HZ as u64);
+const STATIC_INTERVAL: Duration = Duration::from_millis(100);
+const IDLE_INTERVAL: Duration = Duration::from_millis(200);
+const INACTIVE_INTERVAL: Duration = Duration::from_secs(2);
 const PLAYBACK_INTERVAL_MS: u64 = 80;
 const SCAN_INTERVAL_MS: u64 = 500;
 const META_INTERVAL_MS: u64 = 1000;
 
-pub fn start(initial: Preferences) -> Option<Sender<Preferences>> {
+struct HighResolutionTimer {
+    active: bool,
+}
+
+impl HighResolutionTimer {
+    fn acquire() -> Self {
+        Self {
+            active: unsafe { timeBeginPeriod(1) } == 0,
+        }
+    }
+}
+
+impl Drop for HighResolutionTimer {
+    fn drop(&mut self) {
+        if self.active {
+            unsafe {
+                timeEndPeriod(1);
+            }
+        }
+    }
+}
+
+fn update_frame_timer(timer: &mut Option<HighResolutionTimer>, animated: bool) {
+    if animated {
+        if timer.is_none() {
+            *timer = Some(HighResolutionTimer::acquire());
+        }
+    } else {
+        *timer = None;
+    }
+}
+
+fn next_deadline(previous: Option<Instant>, interval: Duration, now: Instant) -> Instant {
+    match previous.and_then(|last| last.checked_add(interval)) {
+        Some(deadline) if deadline > now => deadline,
+        Some(_) => now,
+        None => now + interval,
+    }
+}
+
+#[derive(Default)]
+struct FramePacer {
+    deadline: Option<Instant>,
+}
+
+impl FramePacer {
+    fn next(&mut self, interval: Duration, frame_start: Instant) -> Instant {
+        let deadline = next_deadline(self.deadline, interval, frame_start);
+        self.deadline = Some(deadline);
+        deadline
+    }
+
+    fn reset(&mut self) {
+        self.deadline = None;
+    }
+}
+
+pub struct Command {
+    pub prefs: Preferences,
+    pub preview: bool,
+}
+
+pub fn start(initial: Preferences) -> Option<Sender<Command>> {
     let (sender, receiver) = mpsc::channel();
     std::thread::Builder::new()
         .name("swiftpane-lyrics".into())
@@ -454,13 +519,53 @@ fn pause_exit_active<'a>(
 fn motion_config(prefs: &Preferences) -> MotionConfig {
     MotionConfig {
         entrance: prefs.entrance,
+        movement: prefs.movement,
+        exit: prefs.exit,
         shake_frequency: f32::from(prefs.shake_tenths) / 10.,
         post_sing_linger_ms: i32::from(prefs.linger_quarters) * 250,
         ..Default::default()
     }
 }
 
-fn run(mut prefs: Preferences, updates: Receiver<Preferences>) {
+fn preview_document() -> LyricDocument {
+    engine::parse_lrc(
+        "[00:00.00]We follow the stars across the sky\n[00:00.00]我们追着星光，穿过夜空\n[00:02.50]",
+    )
+}
+
+fn preview(prefs: &Preferences, updates: &Receiver<Command>) -> Result<Option<Command>, ()> {
+    let Some(mut view) = Overlay::new(prefs) else {
+        return Ok(None);
+    };
+    let document = preview_document();
+    let config = motion_config(prefs);
+    let started = Instant::now();
+    let mut frame_pacer = FramePacer::default();
+    let mut frame_timer = None;
+    loop {
+        let frame_start = Instant::now();
+        let position = started.elapsed().as_secs_f64() * 1000.;
+        let active = engine::evaluate(&document, position, &config);
+        if active.is_empty() || !view.render(position, &active, &config, prefs) {
+            return Ok(None);
+        }
+        pump_messages();
+        let interval = if view.is_static() {
+            STATIC_INTERVAL
+        } else {
+            ANIMATION_INTERVAL
+        };
+        update_frame_timer(&mut frame_timer, interval == ANIMATION_INTERVAL);
+        let deadline = frame_pacer.next(interval, frame_start);
+        match updates.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(command) => return Ok(Some(command)),
+            Err(RecvTimeoutError::Disconnected) => return Err(()),
+            Err(RecvTimeoutError::Timeout) => {}
+        }
+    }
+}
+
+fn run(mut prefs: Preferences, updates: Receiver<Command>) {
     unsafe {
         if RoInitialize(RO_INIT_MULTITHREADED).is_err() {
             return;
@@ -479,24 +584,57 @@ fn run(mut prefs: Preferences, updates: Receiver<Preferences>) {
     let mut next_screen_check = Instant::now();
     let mut pause_exit: Option<PauseExit> = None;
     let mut was_playing = false;
+    let mut frame_pacer = FramePacer::default();
+    let mut frame_timer = None;
 
+    let mut command: Option<Command> = None;
     loop {
-        while !prefs.visible || prefs.opacity == 0 {
+        if let Some(next) = command.take() {
+            last_position = None;
+            if next.preview
+                || prefs.size != next.prefs.size
+                || prefs.colors != next.prefs.colors
+                || prefs.entrance != next.prefs.entrance
+                || prefs.exit != next.prefs.exit
+                || prefs.direction != next.prefs.direction
+            {
+                overlay = None;
+            }
+            prefs = next.prefs;
+            if next.preview {
+                frame_timer = None;
+                pause_exit = None;
+                was_playing = false;
+                smtc = None;
+                clock = Clock::new();
+                let Ok(next) = preview(&prefs, &updates) else {
+                    return;
+                };
+                frame_pacer.reset();
+                command = next;
+                continue;
+            }
+        }
+        if !prefs.visible || prefs.opacity == 0 {
             if pending.take().is_some() {
                 load_tries = 0;
             }
+            loaders = [None, None];
             overlay = None;
             smtc = None;
             clock = Clock::new();
             last_position = None;
             pause_exit = None;
             was_playing = false;
+            frame_timer = None;
             let Ok(next) = updates.recv() else { return };
-            prefs = next;
+            frame_pacer.reset();
+            command = Some(next);
+            continue;
         }
 
         let frame_start = Instant::now();
-        let mut interval = IDLE_INTERVAL_MS;
+        let mut interval = IDLE_INTERVAL;
         if smtc.is_none() {
             smtc = Smtc::new();
         }
@@ -554,7 +692,7 @@ fn run(mut prefs: Preferences, updates: Receiver<Preferences>) {
                 was_playing = false;
             }
         } else {
-            interval = 2000;
+            interval = INACTIVE_INTERVAL;
         }
 
         if frame_start >= next_screen_check {
@@ -564,7 +702,7 @@ fn run(mut prefs: Preferences, updates: Receiver<Preferences>) {
                 last_position = None;
             }
         }
-        let position = clock.position_ms(filetime_now());
+        let position = prefs.lyric_position(clock.position_ms(filetime_now()));
         let playing = clock.valid && clock.playing;
         let mut fresh_start = false;
         if playing {
@@ -604,7 +742,6 @@ fn run(mut prefs: Preferences, updates: Receiver<Preferences>) {
         let config = motion_config(&prefs);
         if let Some(document) = doc.as_ref().filter(|_| clock.valid) {
             if clock.playing {
-                let mut steady_hold = false;
                 if last_position != Some(position) {
                     let mut active = engine::evaluate(document, position, &config);
                     if fresh_start {
@@ -619,7 +756,6 @@ fn run(mut prefs: Preferences, updates: Receiver<Preferences>) {
                             active.push(item);
                         }
                     }
-                    steady_hold = engine::hold_phase(&active, position, &config);
                     if active.is_empty() {
                         if let Some(view) = overlay.as_mut() {
                             view.hide();
@@ -636,15 +772,11 @@ fn run(mut prefs: Preferences, updates: Receiver<Preferences>) {
                     }
                     last_position = overlay.as_ref().map(|_| position);
                 }
-                if overlay.as_ref().is_some_and(Overlay::has_layers) {
-                    interval = if steady_hold {
-                        if prefs.shake_tenths == 0 {
-                            STATIC_INTERVAL_MS
-                        } else {
-                            HOLD_INTERVAL_MS
-                        }
+                if let Some(view) = overlay.as_ref().filter(|view| view.has_layers()) {
+                    interval = if view.is_static() {
+                        STATIC_INTERVAL
                     } else {
-                        FPS_INTERVAL_MS
+                        ANIMATION_INTERVAL
                     };
                 }
             } else if let Some(exit) = pause_exit {
@@ -652,6 +784,7 @@ fn run(mut prefs: Preferences, updates: Receiver<Preferences>) {
                     if let Some(view) = overlay.as_mut() {
                         view.hide();
                     }
+                    overlay = None;
                     last_position = None;
                 } else {
                     let elapsed = exit.started.elapsed().as_secs_f64() * 1000.0;
@@ -679,7 +812,7 @@ fn run(mut prefs: Preferences, updates: Receiver<Preferences>) {
                         {
                             overlay = None;
                         }
-                        interval = FPS_INTERVAL_MS;
+                        interval = ANIMATION_INTERVAL;
                         last_position = Some(virtual_position);
                     }
                 }
@@ -690,22 +823,18 @@ fn run(mut prefs: Preferences, updates: Receiver<Preferences>) {
         }
 
         pump_messages();
-        let remaining = Duration::from_millis(interval).saturating_sub(frame_start.elapsed());
+        update_frame_timer(&mut frame_timer, interval == ANIMATION_INTERVAL);
+        let deadline = frame_pacer.next(interval, frame_start);
+        let remaining = deadline.saturating_duration_since(Instant::now());
         match updates.recv_timeout(remaining) {
             Ok(next) => {
                 let delay =
-                    Duration::from_millis(FPS_INTERVAL_MS).saturating_sub(frame_start.elapsed());
-                std::thread::sleep(delay);
-                let next = updates.try_iter().last().unwrap_or(next);
-                if prefs.size != next.size
-                    || prefs.colors != next.colors
-                    || prefs.entrance != next.entrance
-                    || prefs.direction != next.direction
-                {
-                    overlay = None;
+                    (frame_start + ANIMATION_INTERVAL).saturating_duration_since(Instant::now());
+                if !delay.is_zero() {
+                    std::thread::sleep(delay);
                 }
-                prefs = next;
-                last_position = None;
+                frame_pacer.reset();
+                command = Some(updates.try_iter().last().unwrap_or(next));
             }
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => return,
@@ -716,6 +845,78 @@ fn run(mut prefs: Preferences, updates: Receiver<Preferences>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn animation_pacing_targets_120_frames_per_second_and_drops_late_frames() {
+        assert_eq!(ANIMATION_HZ, 120);
+        assert_eq!(ANIMATION_INTERVAL, Duration::from_nanos(8_333_333));
+        assert!((ANIMATION_INTERVAL.as_secs_f64() * f64::from(ANIMATION_HZ) - 1.0).abs() < 1e-6);
+
+        let base = Instant::now();
+        assert_eq!(
+            next_deadline(Some(base), ANIMATION_INTERVAL, base),
+            base + ANIMATION_INTERVAL
+        );
+        let late = base + Duration::from_millis(25);
+        assert_eq!(next_deadline(Some(base), ANIMATION_INTERVAL, late), late);
+
+        let mut pacer = FramePacer::default();
+        let first = pacer.next(ANIMATION_INTERVAL, base);
+        assert_eq!(
+            pacer.next(ANIMATION_INTERVAL, base),
+            first + ANIMATION_INTERVAL
+        );
+    }
+
+    #[test]
+    #[ignore = "Measures Windows timer pacing for one second"]
+    fn animation_timer_paces_120_frames_per_second() {
+        let _timer = HighResolutionTimer::acquire();
+        let (_sender, receiver) = mpsc::channel::<()>();
+        let mut pacer = FramePacer::default();
+        let started = Instant::now();
+        for _ in 0..ANIMATION_HZ {
+            let deadline = pacer.next(ANIMATION_INTERVAL, Instant::now());
+            let _ = receiver.recv_timeout(deadline.saturating_duration_since(Instant::now()));
+        }
+        let elapsed = started.elapsed();
+        eprintln!(
+            "120 timer waits: {:.1} ms ({:.1} fps)",
+            elapsed.as_secs_f64() * 1000.,
+            f64::from(ANIMATION_HZ) / elapsed.as_secs_f64()
+        );
+        assert!(elapsed >= Duration::from_millis(950));
+        assert!(elapsed <= Duration::from_millis(1250));
+    }
+
+    #[test]
+    fn preview_covers_display_and_exit_without_playback() {
+        let document = preview_document();
+        let config = motion_config(&Preferences::default());
+        let active = engine::evaluate(&document, 0., &config);
+        assert_eq!(active.len(), 1);
+        assert!(!active[0].line.secondary_text.is_empty());
+        assert_eq!(active[0].hold_end_ms, 3500.);
+        assert_eq!(engine::evaluate(&document, 3800., &config).len(), 1);
+        assert!(engine::evaluate(&document, 4500., &config).is_empty());
+    }
+
+    #[test]
+    #[ignore = "Displays a sample on the desktop with normal lyrics disabled"]
+    fn desktop_preview_without_music() {
+        unsafe { RoInitialize(RO_INIT_MULTITHREADED).unwrap() };
+        let (_sender, receiver) = mpsc::channel();
+        let prefs = Preferences {
+            visible: false,
+            entrance: Entrance::Meteor,
+            movement: Movement::Wave,
+            exit: Exit::Fade,
+            ..Default::default()
+        };
+        let started = Instant::now();
+        assert!(matches!(preview(&prefs, &receiver), Ok(None)));
+        assert!(started.elapsed() >= Duration::from_millis(4400));
+    }
     #[test]
     #[ignore = "Requires both players already playing and QQ lyric network access"]
     fn live_qq_kugou() {

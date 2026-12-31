@@ -292,7 +292,7 @@ fn preview() {
             ] {
                 p.navigate(page);
                 p.update = if suffix == "-badge" {
-                    crate::update::Status::New("0.6.1".into())
+                    crate::update::Status::New("0.7.1".into())
                 } else {
                     Default::default()
                 };
@@ -343,9 +343,10 @@ fn preview() {
 fn settings_hit_areas() {
     use render::preferences::*;
     let p = sample_panel();
-    for tab in 0..=ABOUT {
+    for tab in 0..=ABOUT + 1 {
         let view = View {
-            tab,
+            effects: tab > ABOUT,
+            tab: if tab > ABOUT { LYRICS } else { tab },
             ..Default::default()
         };
         let controls = view.layout();
@@ -366,6 +367,7 @@ fn settings_hit_areas() {
 #[ignore = "Render standalone settings with example data"]
 fn settings_preview() {
     use render::preferences::*;
+    const PREVIEW_SCALE: f32 = 0.9;
     let mut p = sample_panel();
     p.startup = Some(crate::integration::Startup::Off);
     p.display_instance = Some(r"DISPLAY\BOE0B70\sample".into());
@@ -375,12 +377,14 @@ fn settings_preview() {
         "TRG0000".into(),
         crate::profiles::parse("TRG0000", crate::profiles::EXAMPLE),
     )];
-    let len = (W * H * 4) as u32;
+    let width = (W as f32 * PREVIEW_SCALE).round() as i32;
+    let height = (H as f32 * PREVIEW_SCALE).round() as i32;
+    let len = (width * height * 4) as u32;
     let bmi = BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER {
             biSize: 40,
-            biWidth: W,
-            biHeight: H,
+            biWidth: width,
+            biHeight: height,
             biPlanes: 1,
             biBitCount: 32,
             biSizeImage: len,
@@ -395,44 +399,56 @@ fn settings_preview() {
         let prev = SelectObject(dc, bitmap.into());
         let canvas = render::Canvas::new().unwrap();
         let rect = RECT {
-            right: W,
-            bottom: H,
+            right: width,
+            bottom: height,
             ..Default::default()
         };
         for (name, theme) in [("dark", theme::Theme::Dark), ("light", theme::Theme::Light)] {
             p.theme = theme;
             for (tab, section) in [
                 "settings",
-                "shortcuts",
                 "curves",
                 "displays",
                 "lyrics",
+                "shortcuts",
                 "about",
                 "badge-about",
+                "effects",
+                "effects-open",
             ]
             .iter()
             .enumerate()
             {
-                p.auto_check = tab > ABOUT;
+                p.auto_check = *section == "badge-about";
                 p.update = if p.auto_check {
-                    crate::update::Status::New("0.6.1".into())
+                    crate::update::Status::New("0.7.1".into())
                 } else {
                     Default::default()
                 };
-                let tab = tab.min(ABOUT);
+                let effects = *section == "effects";
+                let open = *section == "effects-open";
+                let effects_page = effects || open;
+                let tab = if effects_page { LYRICS } else { tab.min(ABOUT) };
                 p.lyrics.entrance = if name == "dark" {
                     crate::lyrics::Entrance::Meteor
                 } else {
                     crate::lyrics::Entrance::Rise
                 };
+                let selected_effect = Effect::ROWS[0]
+                    .iter()
+                    .position(|effect| effect.selected(&p.lyrics))
+                    .unwrap_or(0);
                 canvas
                     .preferences(
                         dc,
                         &rect,
-                        1.,
+                        PREVIEW_SCALE,
                         &p,
                         &View {
                             tab,
+                            effects: effects_page,
+                            dropdown: open.then_some(0),
+                            dropdown_index: open.then_some(selected_effect),
                             ..Default::default()
                         },
                     )
@@ -444,8 +460,8 @@ fn settings_preview() {
                     0,
                     54,
                     40,
-                    W as u32,
-                    H as u32,
+                    width as u32,
+                    height as u32,
                     0x200001,
                     0,
                     len,
@@ -482,21 +498,23 @@ fn lyric_controls_track_their_displayed_values() {
         assert_eq!(lyric_value_at(param, W as f32), i32::from(max));
         assert_eq!(lyric_value_at(param, 483.5), i32::from((min + max) / 2));
     }
+    assert_eq!(view.hit(&panel, 580., 110.), Some(Action::LyricPage(true)));
     assert_eq!(
-        view.hit(&panel, 580., 200.),
-        Some(Action::LyricEntrance(crate::lyrics::Entrance::Meteor))
-    );
-    assert_eq!(
-        view.hit(&panel, 621., 355.),
+        view.hit(&panel, 621., 278.),
         Some(Action::LyricSlider(Parameter::Size))
     );
-    for step in 0..=10 {
-        let pointer = 346. + step as f32 * 27.5;
+    for step in 0..=8 {
+        let pointer = 346. + step as f32 * 275. / 8.;
         assert_eq!(
-            view.hit(&panel, pointer, 394.),
+            view.hit(&panel, pointer, 328.),
             Some(Action::LyricSlider(Parameter::Linger))
         );
-        assert_eq!(lyric_value_at(Parameter::Linger, pointer), step + 2);
+        assert_eq!(lyric_value_at(Parameter::Linger, pointer), step + 4);
+        assert_eq!(
+            view.hit(&panel, pointer, 378.),
+            Some(Action::LyricSlider(Parameter::Timing))
+        );
+        assert_eq!(lyric_value_at(Parameter::Timing, pointer), step);
     }
     assert_eq!(view.hit(&panel, 601., 493.), Some(Action::LyricColor(1)));
     panel.lyrics.direction = Direction::Solid;
@@ -505,11 +523,133 @@ fn lyric_controls_track_their_displayed_values() {
 }
 
 #[test]
+fn lyric_pages_expose_only_their_own_controls() {
+    use render::preferences::*;
+    let mut view = View {
+        tab: LYRICS,
+        ..Default::default()
+    };
+    let actions = |view: &View| {
+        view.layout()
+            .into_iter()
+            .map(|(action, _)| action)
+            .collect::<Vec<_>>()
+    };
+    assert!(
+        !actions(&view)
+            .iter()
+            .any(|action| matches!(action, Action::RecordShortcut(_) | Action::LyricEffect(_)))
+    );
+    view.effects = true;
+    let effects = actions(&view);
+    assert_eq!(
+        effects
+            .iter()
+            .filter(|action| matches!(action, Action::LyricEffect(_)))
+            .count(),
+        3
+    );
+    assert!(effects.contains(&Action::PreviewLyrics));
+    assert!(
+        !effects
+            .iter()
+            .any(|action| matches!(action, Action::LyricSlider(_) | Action::LyricColor(_)))
+    );
+    view.tab = SHORTCUTS;
+    let shortcuts = actions(&view);
+    for target in [Binding::Mixer, Binding::Lyrics] {
+        assert!(shortcuts.contains(&Action::RecordShortcut(target)));
+        assert!(shortcuts.contains(&Action::ResetShortcut(target)));
+    }
+}
+
+#[test]
+fn general_owns_taskbar_and_win_a_while_shortcuts_only_manage_keys() {
+    use render::preferences::*;
+    let actions = |tab| {
+        View {
+            tab,
+            ..Default::default()
+        }
+        .layout()
+        .into_iter()
+        .map(|(action, _)| action)
+        .collect::<Vec<_>>()
+    };
+    let general = actions(0);
+    for row in [1, 2, 3, 5] {
+        assert!(general.contains(&Action::Control(panel::Item::OptionRow(row))));
+    }
+    assert!(!general.contains(&Action::Control(panel::Item::OptionRow(4))));
+    let shortcuts = actions(SHORTCUTS);
+    assert!(shortcuts.contains(&Action::Control(panel::Item::OptionRow(4))));
+    for row in [1, 2, 3, 5] {
+        assert!(!shortcuts.contains(&Action::Control(panel::Item::OptionRow(row))));
+    }
+    for target in [Binding::Mixer, Binding::Lyrics] {
+        assert!(shortcuts.contains(&Action::RecordShortcut(target)));
+        assert!(shortcuts.contains(&Action::ResetShortcut(target)));
+    }
+}
+
+#[test]
+fn effect_dropdown_prefers_options_and_dismisses_outside_clicks() {
+    use render::preferences::*;
+    assert_eq!(
+        Effect::ROWS.iter().map(|row| row.len()).collect::<Vec<_>>(),
+        [4, 3, 4]
+    );
+    assert_eq!(Effect::ROWS[0][3].label(), "粒子重组");
+    assert_eq!(Effect::ROWS[2][3].label(), "粒子溃散");
+    let panel = sample_panel();
+    let mut view = View {
+        tab: LYRICS,
+        effects: true,
+        ..Default::default()
+    };
+    let trigger = effect_rect(0);
+    assert_eq!(
+        view.hit(&panel, trigger.0 + trigger.2 / 2., trigger.center_y()),
+        Some(Action::LyricEffect(0))
+    );
+    view.dropdown = Some(0);
+    view.dropdown_index = Some(0);
+    for row in 0..Effect::ROWS.len() {
+        view.dropdown = Some(row);
+        for column in 0..Effect::ROWS[row].len() {
+            let rect = dropdown_option(row, column);
+            assert!(rect.0 >= 0. && rect.1 >= 0. && rect.0 + rect.2 <= W as f32);
+            assert!(rect.1 + rect.3 <= H as f32);
+            assert_eq!(
+                view.hit(&panel, rect.0 + rect.2 / 2., rect.center_y()),
+                Some(Action::LyricOption(row, column))
+            );
+        }
+        let trigger = effect_rect(row);
+        assert_eq!(
+            view.hit(&panel, trigger.0 + trigger.2 / 2., trigger.center_y()),
+            Some(Action::LyricEffect(row))
+        );
+    }
+    view.dropdown = Some(0);
+    let preview = view
+        .layout()
+        .into_iter()
+        .find(|(action, _)| *action == Action::PreviewLyrics)
+        .unwrap()
+        .1;
+    assert_eq!(
+        view.hit(&panel, preview.0 + preview.2 / 2., preview.center_y()),
+        Some(Action::DismissDropdown)
+    );
+}
+
+#[test]
 fn settings_brightness_slider() {
     use render::preferences::*;
     let mut p = sample_panel();
     let v = View {
-        tab: 3,
+        tab: DISPLAYS,
         ..Default::default()
     };
     assert_eq!(v.hit(&p, 474., 172.), Some(LEVEL));

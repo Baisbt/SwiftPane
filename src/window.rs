@@ -41,23 +41,27 @@ const RADIO_PERMISSION: u32 = WM_APP + 8;
 const FRAME: u32 = WM_APP + 9;
 
 // Wait for the compositor off the UI thread, only while a scroll is moving.
-fn frame_clock(hwnd: HWND) -> std::sync::mpsc::SyncSender<()> {
+fn frame_clock(hwnd: HWND) -> Option<std::sync::mpsc::SyncSender<()>> {
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
     let handle = hwnd.0 as usize;
-    std::thread::spawn(move || {
-        while rx.recv().is_ok() {
-            let start = Instant::now();
-            if unsafe { DwmFlush() }.is_err() || start.elapsed() < Duration::from_millis(1) {
-                std::thread::sleep(Duration::from_millis(7));
+    std::thread::Builder::new()
+        .name("swiftpane-frame".into())
+        .stack_size(128 * 1024)
+        .spawn(move || {
+            while rx.recv().is_ok() {
+                let start = Instant::now();
+                if unsafe { DwmFlush() }.is_err() || start.elapsed() < Duration::from_millis(1) {
+                    std::thread::sleep(Duration::from_millis(7));
+                }
+                if unsafe { PostMessageW(Some(HWND(handle as _)), FRAME, WPARAM(0), LPARAM(0)) }
+                    .is_err()
+                {
+                    break;
+                }
             }
-            if unsafe { PostMessageW(Some(HWND(handle as _)), FRAME, WPARAM(0), LPARAM(0)) }
-                .is_err()
-            {
-                break;
-            }
-        }
-    });
-    tx
+        })
+        .ok()?;
+    Some(tx)
 }
 
 #[derive(Default)]
@@ -106,7 +110,8 @@ impl Drop for Apartment {
 }
 
 struct App {
-    lyric_updates: Option<std::sync::mpsc::Sender<crate::lyrics::Preferences>>,
+    hwnd: HWND,
+    lyric_updates: Option<std::sync::mpsc::Sender<crate::lyrics::Command>>,
     lyric_key: Option<i32>,
     update_rx: Option<std::sync::mpsc::Receiver<crate::update::Event>>,
     settings: Option<settings::Settings>,
@@ -124,7 +129,7 @@ struct App {
     lost_focus: Option<Instant>,
     wheel: i32,
     motion: Motion,
-    frames: std::sync::mpsc::SyncSender<()>,
+    frames: Option<std::sync::mpsc::SyncSender<()>>,
     media_retry: usize,
     frame_pending: bool,
     entrance: Option<Entrance>,
@@ -132,11 +137,24 @@ struct App {
 }
 
 impl App {
+    fn request_frame(&mut self) -> bool {
+        if self.frame_pending {
+            return true;
+        }
+        if self.frames.is_none() {
+            self.frames = frame_clock(self.hwnd);
+        }
+        self.frame_pending = self
+            .frames
+            .as_ref()
+            .is_some_and(|sender| sender.try_send(()).is_ok());
+        self.frame_pending
+    }
     fn schedule(&mut self) {
         if !self.frame_pending
             && (self.motion.last.is_some() || self.entrance.is_some() || self.slide.is_some())
         {
-            self.frame_pending = self.frames.try_send(()).is_ok();
+            self.request_frame();
         }
     }
     fn submit(&mut self, change: Option<Change>) {
@@ -286,13 +304,17 @@ fn create(preference: Option<std::path::PathBuf>) -> Result<HWND> {
             crate::update::Status::Ready
         };
         let state = App {
+            hwnd,
             lyric_updates: None,
             lyric_key: None,
             update_rx,
             settings: None,
             panel: Panel {
                 mixer_shortcut: shortcut,
-                lyrics: preference.as_deref().map(crate::lyrics::Preferences::load).unwrap_or_default(),
+                lyrics: preference
+                    .as_deref()
+                    .map(crate::lyrics::Preferences::load)
+                    .unwrap_or_default(),
 
                 auto_check,
                 update,
@@ -322,7 +344,7 @@ fn create(preference: Option<std::path::PathBuf>) -> Result<HWND> {
             lost_focus: None,
             wheel: 0,
             motion: Motion::default(),
-            frames: frame_clock(hwnd),
+            frames: None,
             media_retry: 0,
             frame_pending: false,
             entrance: None,
@@ -629,6 +651,8 @@ fn hide(hwnd: HWND) {
             a.panel.navigate(Page::Home);
             a.wheel = 0;
             a.motion = Motion::default();
+            a.frames = None;
+            a.frame_pending = false;
         });
         let _ = ShowWindow(hwnd, SW_HIDE);
         SetTimer(Some(hwnd), IDLE_RELEASE, KEEP_WARM_MS, None);
@@ -1436,9 +1460,6 @@ fn paint(hwnd: HWND) {
             if a.paint.is_none() {
                 a.paint = Canvas::new().ok();
             }
-            let Some(canvas) = a.paint.as_ref() else {
-                return;
-            };
             if !a.panel.fading() {
                 a.panel.art_transition = None;
             }
@@ -1448,8 +1469,11 @@ fn paint(hwnd: HWND) {
                 && !a.frame_pending
                 && IsWindowVisible(hwnd).as_bool()
             {
-                a.frame_pending = a.frames.try_send(()).is_ok();
+                a.request_frame();
             }
+            let Some(canvas) = a.paint.as_ref() else {
+                return;
+            };
             if a.slide
                 .as_ref()
                 .is_some_and(|s| s.draw(dc, rect, canvas, &a.panel, a.scale))
@@ -1526,7 +1550,9 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             {
                 open_mixer(hwnd)
             }
-            crate::integration::MIXER if settings::recording() => settings::reserved_key(crate::integration::MIXER_KEY),
+            crate::integration::MIXER if settings::recording() => {
+                settings::reserved_key(crate::integration::MIXER_KEY)
+            }
             crate::integration::MIXER
                 if app(|a| a.panel.takeover[2] && a.panel.mixer_shortcut == Default::default()) =>
             {
@@ -1665,7 +1691,10 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                         }
                         // Leave the screen worker attached while the settings slider
                         // is active; it owns the selected monitor and its hardware handle.
-                        let keep_screen = a.settings.as_ref().is_some_and(|s| s.view.tab == 3);
+                        let keep_screen = a
+                            .settings
+                            .as_ref()
+                            .is_some_and(|s| s.view.tab == crate::render::preferences::DISPLAYS);
                         a.devices.release_idle(hwnd, keep_screen);
                         let state = &mut a.panel.state;
                         state.mix = None;
@@ -1719,26 +1748,27 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             devices::UPDATED => {
                 let mut new_track = false;
                 let dirty = app(|a| {
-                    let old = a.panel.state.clone();
+                    let old_track = a.panel.state.track.clone();
                     let notice = a.panel.notice;
-                    if let Some(error) = a.devices.apply(&mut a.panel.state) {
+                    let (error, changed) = a.devices.apply(&mut a.panel.state);
+                    if let Some(error) = error {
                         a.panel.notice = Some(error);
                         a.panel.pending = None;
                         a.tick = 0;
                     }
                     new_track = a.panel.page == Page::Home
                         && a.panel.state.track.as_ref().is_some_and(|t| {
-                            !old.track.as_ref().is_some_and(|o| {
+                            !old_track.as_ref().is_some_and(|o| {
                                 o.source == t.source && o.title == t.title && o.artist == t.artist
                             })
                         });
-                    let previous = old.track.as_ref().and_then(|t| t.art.as_ref());
+                    let previous = old_track.as_ref().and_then(|t| t.art.as_ref());
                     let current = a.panel.state.track.as_ref().and_then(|t| t.art.as_ref());
                     if previous != current && a.panel.page == Page::Home && animations_enabled() {
                         a.panel.art_transition = Some((Instant::now(), previous.cloned()));
                     }
                     a.panel.reconcile();
-                    old != a.panel.state || notice != a.panel.notice
+                    changed || notice != a.panel.notice
                 });
                 if dirty && !settings::current().0.is_null() {
                     redraw(settings::current());
