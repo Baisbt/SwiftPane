@@ -1,5 +1,6 @@
-use super::engine::{self, ActiveLine, LyricLine, MotionConfig, SCRAMBLE_CHARSET};
+use super::engine::{self, ActiveLine, GlyphNoise, LyricLine, MotionConfig, SCRAMBLE_CHARSET};
 use super::{Preferences, layout};
+use std::collections::HashMap;
 use windows::{
     Win32::Graphics::{
         Direct2D::{Common::*, *},
@@ -10,11 +11,13 @@ use windows::{
 use windows_numerics::{Matrix3x2, Vector2};
 
 const TRANSLATION_SCALE: f32 = 0.72;
+const MEASURE_CACHE_LIMIT: usize = 256;
 
 pub(super) struct Typesetter {
     factory: IDWriteFactory,
     primary: IDWriteTextFormat,
     translation: IDWriteTextFormat,
+    measured: HashMap<(char, bool), Ink>,
     em: f32,
 }
 
@@ -24,8 +27,10 @@ struct Letter {
     secondary: bool,
     center: Vector2,
     source: D2D_RECT_F,
+    noise: GlyphNoise,
 }
 
+#[derive(Clone)]
 struct Ink {
     layout: IDWriteTextLayout,
     width: f32,
@@ -68,12 +73,17 @@ impl Typesetter {
                 primary: format(em)?,
                 translation: format(em * TRANSLATION_SCALE)?,
                 factory,
+                measured: HashMap::with_capacity(64),
                 em,
             })
         }
     }
 
-    fn measure(&self, letter: char, secondary: bool) -> Result<Ink> {
+    fn measure(&mut self, letter: char, secondary: bool) -> Result<Ink> {
+        let key = (letter, secondary);
+        if let Some(ink) = self.measured.get(&key) {
+            return Ok(ink.clone());
+        }
         let format = if secondary {
             &self.translation
         } else {
@@ -91,15 +101,20 @@ impl Typesetter {
             layout.GetMetrics(&mut metrics)?;
             layout
         };
-        Ok(Ink {
+        let ink = Ink {
             layout,
             width: metrics.widthIncludingTrailingWhitespace.max(1.),
             height: metrics.height.max(1.),
             row_width: 0.,
-        })
+        };
+        if self.measured.len() >= MEASURE_CACHE_LIMIT {
+            self.measured.clear();
+        }
+        self.measured.insert(key, ink.clone());
+        Ok(ink)
     }
 
-    pub fn arrange(&self, line: &LyricLine, max_width: f32) -> Result<Block> {
+    pub fn arrange(&mut self, line: &LyricLine, max_width: f32, motion_seed: u32) -> Result<Block> {
         let mut block = Block {
             ink: Vec::new(),
             letters: Vec::new(),
@@ -159,6 +174,7 @@ impl Typesetter {
                                 Y: block.height + height * 0.5,
                             },
                             source: D2D_RECT_F::default(),
+                            noise: GlyphNoise::new(motion_seed, index, secondary),
                         });
                         block.ink.push(ink);
                     }
@@ -179,9 +195,14 @@ impl Typesetter {
                 secondary: false,
                 center: Vector2::default(),
                 source: D2D_RECT_F::default(),
+                noise: GlyphNoise::default(),
             });
         }
         Ok(block)
+    }
+
+    pub fn clear_cache(&mut self) {
+        self.measured.clear();
     }
 }
 
@@ -316,13 +337,14 @@ impl Sheet {
     ) {
         let (sine, cosine) = transform.tilt.sin_cos();
         for letter in &self.letters {
-            let state = engine::glyph_state(
+            let state = engine::glyph_state_with_noise(
                 position,
                 item,
                 config,
                 letter.index,
                 letter.total,
                 letter.secondary,
+                &letter.noise,
             );
             if state.opacity <= 0.004 {
                 continue;
@@ -363,6 +385,21 @@ impl Sheet {
                 bottom: half_height,
             };
             unsafe {
+                if state.trail.1 < 0. {
+                    for step in [3., 2., 1.] {
+                        let mut ghost = matrix;
+                        ghost.M31 += state.trail.0 * step * transform.motion_scale;
+                        ghost.M32 += state.trail.1 * step * transform.motion_scale;
+                        target.SetTransform(&ghost);
+                        target.DrawBitmap(
+                            &self.image,
+                            Some(&dest),
+                            state.opacity * (4. - step) * 0.09 * (-state.trail.1 / 6.).min(1.),
+                            D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                            Some(&source),
+                        );
+                    }
+                }
                 target.SetTransform(&matrix);
                 target.DrawBitmap(
                     &self.image,

@@ -1,7 +1,8 @@
-use super::engine::{ActiveLine, MotionConfig};
+use super::engine::{self, ActiveLine, MotionConfig};
 use super::layout::{Bounds, place};
 use super::text::{Sheet, Transform, Typesetter};
-use super::Preferences;
+use super::{Entrance, Preferences};
+use std::hash::{BuildHasher, RandomState};
 use std::mem::size_of;
 use std::sync::Once;
 use windows::Win32::{
@@ -51,17 +52,21 @@ impl Screen {
     }
 }
 
-struct Surface {
-    dc: HDC,
+pub(super) struct Surface {
+    pub(super) dc: HDC,
     bitmap: HBITMAP,
     previous: HGDIOBJ,
     rect: RECT,
-    #[cfg(test)]
     bits: *mut std::ffi::c_void,
 }
 
 impl Surface {
-    fn new(bounds: Bounds) -> Option<Self> {
+    pub(super) fn pixels(&self) -> &[u32] {
+        let count = self.rect.right as usize * self.rect.bottom as usize;
+        unsafe { std::slice::from_raw_parts(self.bits.cast(), count) }
+    }
+
+    pub(super) fn new(bounds: Bounds) -> Option<Self> {
         let info = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
                 biSize: size_of::<BITMAPINFOHEADER>() as u32,
@@ -84,7 +89,6 @@ impl Surface {
             }
             let previous = SelectObject(dc, bitmap.into());
             Some(Self {
-                #[cfg(test)]
                 bits,
                 dc,
                 bitmap,
@@ -113,6 +117,7 @@ struct Layer {
     hwnd: HWND,
     index: i32,
     bounds: Bounds,
+    landing: Bounds,
     transform: Transform,
     surface: Surface,
     sheet: Sheet,
@@ -221,6 +226,7 @@ pub(super) struct Overlay {
     text: Typesetter,
     layers: Vec<Layer>,
     active: Vec<i32>,
+    static_opacity: Option<u8>,
 }
 
 impl Overlay {
@@ -248,6 +254,7 @@ impl Overlay {
             text,
             layers: Vec::new(),
             active: Vec::new(),
+            static_opacity: None,
         })
     }
 
@@ -257,7 +264,9 @@ impl Overlay {
 
     pub fn hide(&mut self) {
         self.active.clear();
+        self.static_opacity = None;
         self.layers.clear();
+        self.text.clear_cache();
     }
 
     pub fn has_layers(&self) -> bool {
@@ -272,28 +281,58 @@ impl Overlay {
     ) -> Option<()> {
         let work = self.screen;
         let line = item.line;
-        let block = self.text.arrange(line, work.width as f32 * 0.72).ok()?;
+        let meteor = config.entrance == Entrance::Meteor;
+        let motion_seed = if meteor {
+            RandomState::new().hash_one(line.deterministic_seed) as u32
+        } else {
+            line.deterministic_seed
+        };
+        let block = self
+            .text
+            .arrange(line, work.width as f32 * 0.72, motion_seed)
+            .ok()?;
         let seed = line.deterministic_seed;
         let tilt = ((seed % 1001) as f32 / 1000. - 0.5) * 0.10;
         let (sine, cosine) = tilt.abs().sin_cos();
         let scale = work.scale();
         let edge = (f32::from(prefs.size) * 0.32 + 6.) * scale;
         let tail = config.fall_distance_px * scale;
-        let width = block.width * cosine + block.height * sine + (edge + 15. * scale) * 2.;
+        let side = if meteor {
+            engine::METEOR_DRIFT * 1.2
+        } else {
+            15.
+        };
+        let head = if meteor {
+            engine::METEOR_HEIGHT * 1.2 * scale
+        } else {
+            0.
+        };
+        let width = block.width * cosine + block.height * sine + (edge + side * scale) * 2.;
         let height = block.height * cosine + block.width * sine + 2. * edge + tail;
         let fit = (work.width as f32 * 0.9 / width)
             .min(work.height as f32 * 0.36 / height)
             .min(1.);
-        let size = ((width * fit).ceil() as i32, (height * fit).ceil() as i32);
-        let bounds = loop {
-            let occupied: Vec<_> = self.layers.iter().map(|layer| layer.bounds).collect();
-            if let Some(bounds) = place((work.width, work.height), size, seed, &occupied) {
+        let head = (head * fit).ceil() as i32;
+        let extra = ((side - 15.) * scale * fit).floor() as i32;
+        let size = (
+            (width * fit).ceil() as i32 - 2 * extra,
+            (height * fit).ceil() as i32,
+        );
+        let space = (work.width - 2 * extra, work.height - head);
+        let landing = loop {
+            let occupied: Vec<_> = self.layers.iter().map(|layer| layer.landing).collect();
+            if let Some(bounds) = place(space, size, seed, &occupied) {
                 break bounds;
             }
             if self.layers.is_empty() {
                 return None;
             }
             self.layers.remove(0);
+        };
+        let bounds = Bounds {
+            width: landing.width + 2 * extra,
+            height: landing.height + head,
+            ..landing
         };
         let surface = Surface::new(bounds)?;
         unsafe {
@@ -304,12 +343,13 @@ impl Overlay {
             hwnd: Layer::new_window()?,
             index: line.line_index,
             bounds,
+            landing,
             surface,
             sheet,
             transform: Transform {
                 center: Vector2 {
-                    X: size.0 as f32 * 0.5,
-                    Y: (size.1 as f32 - tail * fit) * 0.5,
+                    X: bounds.width as f32 * 0.5,
+                    Y: head as f32 + (size.1 as f32 - tail * fit) * 0.5,
                 },
                 tilt,
                 fit,
@@ -320,6 +360,13 @@ impl Overlay {
         Some(())
     }
 
+    fn same_lines(&self, active: &[ActiveLine]) -> bool {
+        self.active
+            .iter()
+            .copied()
+            .eq(active.iter().map(|item| item.line.line_index))
+    }
+
     pub fn render(
         &mut self,
         position: f64,
@@ -327,11 +374,17 @@ impl Overlay {
         config: &MotionConfig,
         prefs: &Preferences,
     ) -> bool {
-        self.compose(position, active, config, prefs)
-            && self
-                .layers
-                .iter_mut()
-                .all(|layer| layer.present(self.screen, prefs.opacity))
+        let still = engine::hold_is_static(active, position, config).then_some(prefs.opacity);
+        if still.is_some() && still == self.static_opacity && self.same_lines(active) {
+            return true;
+        }
+        if !self.compose(position, active, config, prefs) {
+            return false;
+        }
+        self.static_opacity = still;
+        self.layers
+            .iter_mut()
+            .all(|layer| layer.present(self.screen, prefs.opacity))
     }
 
     fn compose(
@@ -346,12 +399,7 @@ impl Overlay {
         if active.last().map(|item| item.line.line_index) < self.active.last().copied() {
             self.hide();
         }
-        if !self
-            .active
-            .iter()
-            .copied()
-            .eq(active.iter().map(|item| item.line.line_index))
-        {
+        if !self.same_lines(active) {
             self.layers.retain(|layer| {
                 active
                     .iter()
@@ -401,7 +449,6 @@ impl Overlay {
 #[test]
 #[ignore = "Render bilingual lyrics into hidden Win32 surfaces"]
 fn bilingual_frame_is_stable_and_seeks() {
-    use super::engine;
     let doc = engine::parse_lrc(
         "[00:00.00]We kept the moon in a paper cup\n[00:00.00]我们把月光装进纸杯\n\
          [00:02.50]夜風が街の灯を揺らす\n[00:02.50]晚风轻轻摇动万家灯火\n\
@@ -452,4 +499,17 @@ fn bilingual_frame_is_stable_and_seeks() {
     draw(&mut view, 7800.);
     draw(&mut view, 2400.);
     assert_eq!(view.layers.len(), 1);
+    view.hide();
+    let meteor = MotionConfig {
+        entrance: Entrance::Meteor,
+        ..config
+    };
+    let active = engine::evaluate(&doc, 150., &meteor);
+    assert!(view.compose(150., &active, &meteor, &prefs));
+    let first = snapshot(&view);
+    assert!(view.compose(150., &active, &meteor, &prefs));
+    assert_eq!(first, snapshot(&view));
+    view.hide();
+    assert!(view.compose(150., &active, &meteor, &prefs));
+    assert_ne!(first, snapshot(&view));
 }

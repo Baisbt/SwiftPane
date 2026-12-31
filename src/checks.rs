@@ -292,7 +292,7 @@ fn preview() {
             ] {
                 p.navigate(page);
                 p.update = if suffix == "-badge" {
-                    crate::update::Status::New("0.5.0".into())
+                    crate::update::Status::New("0.6.1".into())
                 } else {
                     Default::default()
                 };
@@ -415,11 +415,16 @@ fn settings_preview() {
             {
                 p.auto_check = tab > ABOUT;
                 p.update = if p.auto_check {
-                    crate::update::Status::New("0.5.0".into())
+                    crate::update::Status::New("0.6.1".into())
                 } else {
                     Default::default()
                 };
                 let tab = tab.min(ABOUT);
+                p.lyrics.entrance = if name == "dark" {
+                    crate::lyrics::Entrance::Meteor
+                } else {
+                    crate::lyrics::Entrance::Rise
+                };
                 canvas
                     .preferences(
                         dc,
@@ -452,7 +457,7 @@ fn settings_preview() {
                     file.extend(n.to_le_bytes());
                 }
                 file.extend_from_slice(std::slice::from_raw_parts(bits.cast::<u8>(), len as usize));
-                std::fs::write(format!("target/{name}-{section}.bmp"), file).unwrap();
+                std::fs::write(format!("target/{name}-{section}.bmp"), &file).unwrap();
             }
         }
         drop(canvas);
@@ -478,13 +483,25 @@ fn lyric_controls_track_their_displayed_values() {
         assert_eq!(lyric_value_at(param, 483.5), i32::from((min + max) / 2));
     }
     assert_eq!(
-        view.hit(&panel, 621., 283.),
+        view.hit(&panel, 580., 200.),
+        Some(Action::LyricEntrance(crate::lyrics::Entrance::Meteor))
+    );
+    assert_eq!(
+        view.hit(&panel, 621., 355.),
         Some(Action::LyricSlider(Parameter::Size))
     );
-    assert_eq!(view.hit(&panel, 601., 400.), Some(Action::LyricColor(1)));
+    for step in 0..=10 {
+        let pointer = 346. + step as f32 * 27.5;
+        assert_eq!(
+            view.hit(&panel, pointer, 394.),
+            Some(Action::LyricSlider(Parameter::Linger))
+        );
+        assert_eq!(lyric_value_at(Parameter::Linger, pointer), step + 2);
+    }
+    assert_eq!(view.hit(&panel, 601., 493.), Some(Action::LyricColor(1)));
     panel.lyrics.direction = Direction::Solid;
-    assert_eq!(view.hit(&panel, 601., 400.), None);
-    assert_eq!(view.hit(&panel, 275., 400.), Some(Action::LyricColor(0)));
+    assert_eq!(view.hit(&panel, 601., 493.), None);
+    assert_eq!(view.hit(&panel, 275., 493.), Some(Action::LyricColor(0)));
 }
 
 #[test]

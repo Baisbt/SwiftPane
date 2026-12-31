@@ -68,7 +68,7 @@ unsafe extern "system" fn collect(hwnd: HWND, data: LPARAM) -> BOOL {
     true.into()
 }
 
-fn windows_for(exe: &str) -> Vec<HWND> {
+pub(crate) fn windows_for(exe: &str) -> Vec<HWND> {
     let mut list: Vec<HWND> = Vec::new();
     unsafe {
         let _ = EnumWindows(

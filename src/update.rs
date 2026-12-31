@@ -81,6 +81,15 @@ struct Request {
     _session: Handle,
 }
 fn request(path: &str, head: bool) -> Option<(Request, u32)> {
+    https_request("github.com", path, head, None)
+}
+
+fn https_request(
+    host: &str,
+    path: &str,
+    head: bool,
+    headers: Option<&[u16]>,
+) -> Option<(Request, u32)> {
     unsafe {
         let session = Handle::new(WinHttpOpen(
             w!("SwiftPane"),
@@ -90,7 +99,12 @@ fn request(path: &str, head: bool) -> Option<(Request, u32)> {
             0,
         ))?;
         WinHttpSetTimeouts(session.0, 4000, 5000, 5000, 7000).ok()?;
-        let connection = Handle::new(WinHttpConnect(session.0, w!("github.com"), 443, 0))?;
+        let connection = Handle::new(WinHttpConnect(
+            session.0,
+            &windows::core::HSTRING::from(host),
+            443,
+            0,
+        ))?;
         let request = Handle::new(WinHttpOpenRequest(
             connection.0,
             if head { w!("HEAD") } else { w!("GET") },
@@ -115,7 +129,7 @@ fn request(path: &str, head: bool) -> Option<(Request, u32)> {
             )
             .ok()?;
         }
-        WinHttpSendRequest(request.0, None, None, 0, 0, 0).ok()?;
+        WinHttpSendRequest(request.0, headers, None, 0, 0, 0).ok()?;
         WinHttpReceiveResponse(request.0, null_mut()).ok()?;
         let mut status = 0u32;
         let mut size = 4;
@@ -137,6 +151,37 @@ fn request(path: &str, head: bool) -> Option<(Request, u32)> {
             status,
         ))
     }
+}
+
+pub(crate) fn get_json(host: &str, path: &str, referer: &str) -> Option<String> {
+    let headers: Vec<u16> = format!("Referer: {referer}\r\n").encode_utf16().collect();
+    let (response, status) = https_request(host, path, false, Some(&headers))?;
+    if status != 200 {
+        return None;
+    }
+    let mut data = Vec::new();
+    let mut chunk = [0u8; 8192];
+    let start = std::time::Instant::now();
+    while start.elapsed().as_secs() < 10 {
+        let mut count = 0;
+        unsafe {
+            WinHttpReadData(
+                response.request.0,
+                chunk.as_mut_ptr().cast(),
+                chunk.len() as u32,
+                &mut count,
+            )
+            .ok()?;
+        }
+        if count == 0 {
+            return String::from_utf8(data).ok();
+        }
+        if data.len() + count as usize > 1048576 {
+            return None;
+        }
+        data.extend_from_slice(&chunk[..count as usize]);
+    }
+    None
 }
 
 fn location() -> Option<String> {

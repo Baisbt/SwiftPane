@@ -1,6 +1,10 @@
 //! Pure lyric timeline + per-glyph motion core, ported from foo_limbus_lyrics.
 //! No Win32, no Direct2D, no global state: everything is a function of positionMs.
 
+use super::Entrance;
+
+pub(super) const METEOR_HEIGHT: f32 = 150.;
+pub(super) const METEOR_DRIFT: f32 = 58.;
 pub const SCRAMBLE_CHARSET: [char; 9] = ['#', '%', '?', '+', '*', '=', '<', '>', '&'];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -15,6 +19,7 @@ pub enum AnimationMode {
 
 #[derive(Clone, Copy, Debug)]
 pub struct MotionConfig {
+    pub entrance: Entrance,
     pub animation_mode: AnimationMode,
     pub enter_speed: f32,
     pub exit_speed: f32,
@@ -31,6 +36,7 @@ pub struct MotionConfig {
 impl Default for MotionConfig {
     fn default() -> Self {
         Self {
+            entrance: Entrance::Rise,
             animation_mode: AnimationMode::FallShake,
             enter_speed: 1.0,
             exit_speed: 1.0,
@@ -48,7 +54,11 @@ impl Default for MotionConfig {
 
 impl MotionConfig {
     fn enter_duration_ms(&self) -> f64 {
-        260.0 / f64::from(self.enter_speed.max(0.25))
+        let duration = match self.entrance {
+            Entrance::Rise => 260.,
+            Entrance::Meteor => 440.,
+        };
+        duration / f64::from(self.enter_speed.max(0.25))
     }
     pub(super) fn exit_duration_ms(&self) -> f64 {
         950.0 / f64::from(self.exit_speed.max(0.15))
@@ -79,6 +89,7 @@ pub struct LyricLine {
 #[derive(Clone, Debug, Default)]
 pub struct LyricDocument {
     pub lines: Vec<LyricLine>,
+    offset_ms: f64,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -95,9 +106,47 @@ pub struct GlyphState {
     pub rotation_deg: f32,
     pub scale: f32,
     pub opacity: f32,
+    pub trail: (f32, f32),
     pub halo_opacity: f32,
     pub is_scrambled: bool,
     pub scramble_char: char,
+}
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct GlyphNoise {
+    ph1: f32,
+    ph2: f32,
+    ph3: f32,
+    ph4: f32,
+    h_drift: f32,
+    h_rot_sign: f32,
+    h_rot_mag: f32,
+    lane_salt: u64,
+}
+
+impl GlyphNoise {
+    pub(super) fn new(seed: u32, glyph_index: usize, is_secondary: bool) -> Self {
+        let lane_salt = if is_secondary {
+            0xD6E8_FEB8_6659_FD93
+        } else {
+            0xA076_1D64_78BD_642F
+        };
+        let phase = |salt: u64| hash_unit(seed, glyph_index, salt) * 2.0 * std::f32::consts::PI;
+        Self {
+            ph1: phase(lane_salt ^ 1),
+            ph2: phase(lane_salt ^ 2),
+            ph3: phase(lane_salt ^ 3),
+            ph4: phase(lane_salt ^ 4),
+            h_drift: hash_signed(seed, glyph_index, lane_salt ^ 5),
+            h_rot_sign: if hash_unit(seed, glyph_index, lane_salt ^ 6) >= 0.5 {
+                1.0
+            } else {
+                -1.0
+            },
+            h_rot_mag: hash_unit(seed, glyph_index, lane_salt ^ 7),
+            lane_salt,
+        }
+    }
 }
 
 pub fn fnv1a32(data: &[u8]) -> u32 {
@@ -220,6 +269,10 @@ fn parse_word_tags(content: &str, line_start: f64) -> (String, Vec<WordTiming>, 
 
 /// Parses plain LRC and Enhanced LRC (`<mm:ss.xx>` word tags) into a LyricDocument.
 pub fn parse_lrc(text: &str) -> LyricDocument {
+    parse_lrc_with_offset(text, 0.)
+}
+
+fn parse_lrc_with_offset(text: &str, mut offset_ms: f64) -> LyricDocument {
     let mut raw: Vec<RawEntry> = Vec::new();
     let mut order = 0usize;
     for line in text.lines() {
@@ -227,12 +280,23 @@ pub fn parse_lrc(text: &str) -> LyricDocument {
         if trimmed.is_empty() || !trimmed.starts_with('[') {
             continue;
         }
+        if let Some((tag, value)) = trimmed[1..]
+            .strip_suffix(']')
+            .and_then(|tag| tag.split_once(':'))
+            && tag.eq_ignore_ascii_case("offset")
+            && let Ok(offset) = value.trim().parse::<i32>()
+        {
+            offset_ms = f64::from(offset);
+            continue;
+        }
         let mut stamps: Vec<f64> = Vec::new();
         let mut rest = trimmed;
         while rest.starts_with('[') {
             let Some(end) = rest.find(']') else { break };
             let inside = &rest[1..end];
-            let Some(ms) = parse_timestamp(inside) else { break };
+            let Some(ms) = parse_timestamp(inside) else {
+                break;
+            };
             stamps.push(ms);
             rest = rest[end + 1..].trim_start_matches([' ', '\t']);
         }
@@ -341,7 +405,18 @@ pub fn parse_lrc(text: &str) -> LyricDocument {
     }
 
     resolve_lrc_timing(&mut lines);
-    LyricDocument { lines }
+    if offset_ms != 0. {
+        for line in &mut lines {
+            line.start_ms = (line.start_ms - offset_ms).max(0.);
+            line.end_ms = (line.end_ms - offset_ms).max(0.);
+            line.sing_end_ms = (line.sing_end_ms - offset_ms).max(0.);
+            for word in &mut line.words {
+                word.start_ms = (word.start_ms - offset_ms).max(0.);
+                word.end_ms = (word.end_ms - offset_ms).max(0.);
+            }
+        }
+    }
+    LyricDocument { lines, offset_ms }
 }
 
 fn resolve_lrc_timing(lines: &mut [LyricLine]) {
@@ -360,7 +435,11 @@ fn resolve_lrc_timing(lines: &mut [LyricLine]) {
         lines[i].end_ms = (lines[i].start_ms + 300.0).max(next_start);
         let explicit_end = lines[i].sing_end_ms;
         if lines[i].is_enhanced_lrc && !lines[i].words.is_empty() {
-            let last_word_start = lines[i].words.last().map(|w| w.start_ms).unwrap_or(lines[i].start_ms);
+            let last_word_start = lines[i]
+                .words
+                .last()
+                .map(|w| w.start_ms)
+                .unwrap_or(lines[i].start_ms);
             let mut resolved_sing_end = if explicit_end > last_word_start + 20.0 {
                 explicit_end
             } else if i + 1 < n {
@@ -392,30 +471,104 @@ fn resolve_lrc_timing(lines: &mut [LyricLine]) {
     }
 }
 
-fn parse_translation_entries(text: &str) -> Vec<(f64, String)> {
-    let mut out = Vec::new();
-    for line in text.lines() {
-        let l = line.trim();
-        if !l.starts_with('[') {
+pub(super) fn add_translation(document: &mut LyricDocument, translation: &str) {
+    let translation = parse_lrc_with_offset(translation, document.offset_ms);
+    for line in &mut document.lines {
+        if line.is_empty || !line.secondary_text.is_empty() {
             continue;
         }
-        let Some(end) = l.find(']') else { continue };
-        let Some(ms) = parse_timestamp(&l[1..end]) else { continue };
-        let txt = l[end + 1..].trim();
-        if !txt.is_empty() {
-            out.push((ms, txt.to_string()));
+        let first = translation
+            .lines
+            .partition_point(|other| other.start_ms < line.start_ms - 120.);
+        let closest = translation.lines[first..]
+            .iter()
+            .take_while(|other| other.start_ms <= line.start_ms + 120.)
+            .filter(|other| !other.is_empty)
+            .min_by(|left, right| {
+                (left.start_ms - line.start_ms)
+                    .abs()
+                    .total_cmp(&(right.start_ms - line.start_ms).abs())
+            });
+        if let Some(other) = closest {
+            line.secondary_text.clone_from(&other.primary_text);
         }
     }
-    out
 }
 
-/// Parses Soda Music KRC (`[start,duration]<offset,duration,0>word ...`) plus optional LRC translation.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum WordFormat {
+    Krc,
+    Yrc,
+    Qrc,
+}
+
+fn timed_words(body: &str, line_start: f64, format: WordFormat) -> Vec<WordTiming> {
+    let (open, close) = if format == WordFormat::Krc {
+        ('<', '>')
+    } else {
+        ('(', ')')
+    };
+    let mut words = Vec::new();
+    let mut pending = None;
+    let mut text_start = 0;
+    for (index, _) in body.match_indices(open) {
+        let rest = &body[index + 1..];
+        let Some(end) = rest.find(close) else { break };
+        let mut tag = rest[..end].split(',');
+        let (Some(start), Some(duration)) = (tag.next(), tag.next()) else {
+            continue;
+        };
+        let (Ok(start), Ok(duration)) =
+            (start.trim().parse::<u32>(), duration.trim().parse::<u32>())
+        else {
+            continue;
+        };
+        let start_ms = f64::from(start)
+            + if format == WordFormat::Krc {
+                line_start
+            } else {
+                0.
+            };
+        let timing = (start_ms, start_ms + f64::from(duration.max(10)));
+        let previous = if format == WordFormat::Qrc {
+            Some(timing)
+        } else {
+            pending.replace(timing)
+        };
+        if let Some((start_ms, end_ms)) = previous
+            && text_start < index
+        {
+            words.push(WordTiming {
+                start_ms,
+                end_ms,
+                text: body[text_start..index].to_owned(),
+            });
+        }
+        text_start = index + end + 2;
+    }
+    if let Some((start_ms, end_ms)) = pending
+        && text_start < body.len()
+    {
+        words.push(WordTiming {
+            start_ms,
+            end_ms,
+            text: body[text_start..].to_owned(),
+        });
+    }
+    words
+}
+
 pub fn parse_krc(krc: &str, translation_lrc: Option<&str>) -> LyricDocument {
-    let translations = translation_lrc
-        .map(parse_translation_entries)
-        .unwrap_or_default();
+    let mut document = parse_timed(krc, WordFormat::Krc);
+    if let Some(translation) = translation_lrc {
+        add_translation(&mut document, translation);
+    }
+    document
+}
+
+pub(super) fn parse_timed(text: &str, format: WordFormat) -> LyricDocument {
     let mut lines: Vec<LyricLine> = Vec::new();
-    for raw_line in krc.lines() {
+    for raw_line in text.lines() {
         let l = raw_line.trim();
         if !l.starts_with('[') {
             continue;
@@ -423,37 +576,19 @@ pub fn parse_krc(krc: &str, translation_lrc: Option<&str>) -> LyricDocument {
         let Some(end) = l.find(']') else { continue };
         let header = &l[1..end];
         let mut hp = header.split(',');
-        let (Some(a), Some(b)) = (hp.next(), hp.next()) else { continue };
+        let (Some(a), Some(b)) = (hp.next(), hp.next()) else {
+            continue;
+        };
         let (Ok(start_ms), Ok(dur_ms)) = (a.trim().parse::<f64>(), b.trim().parse::<f64>()) else {
             continue;
         };
-        if dur_ms <= 0.0 {
+        if !start_ms.is_finite() || start_ms < 0. || !dur_ms.is_finite() || dur_ms <= 0. {
             continue;
         }
         let body = &l[end + 1..];
-        let mut words: Vec<WordTiming> = Vec::new();
-        let mut rest = body;
-        while let Some(lt) = rest.find('<') {
-            let Some(gt_rel) = rest[lt..].find('>') else { break };
-            let gt = lt + gt_rel;
-            let tag = &rest[lt + 1..gt];
-            let mut tp = tag.split(',');
-            let off: f64 = tp.next().and_then(|s| s.trim().parse().ok()).unwrap_or(0.0);
-            let dur: f64 = tp.next().and_then(|s| s.trim().parse().ok()).unwrap_or(0.0);
-            let text_start = gt + 1;
-            let next_lt = rest[text_start..]
-                .find('<')
-                .map(|p| text_start + p)
-                .unwrap_or(rest.len());
-            let text = &rest[text_start..next_lt];
-            if !text.is_empty() {
-                words.push(WordTiming {
-                    start_ms: start_ms + off,
-                    end_ms: start_ms + off + dur.max(10.0),
-                    text: text.to_string(),
-                });
-            }
-            rest = &rest[next_lt..];
+        let mut words = timed_words(body, start_ms, format);
+        if words.is_empty() && format != WordFormat::Krc {
+            continue;
         }
 
         let mut primary: String = words.iter().map(|w| w.text.as_str()).collect::<String>();
@@ -477,34 +612,14 @@ pub fn parse_krc(krc: &str, translation_lrc: Option<&str>) -> LyricDocument {
             }
         }
 
-        let secondary = translations
-            .iter()
-            .filter(|(ts, _)| (ts - start_ms).abs() <= 120.0)
-            .min_by(|x, y| {
-                (x.0 - start_ms)
-                    .abs()
-                    .partial_cmp(&(y.0 - start_ms).abs())
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            })
-            .map(|(_, t)| t.clone())
-            .unwrap_or_default();
-
         let idx = lines.len() as i32;
-        let seed = fnv1a32(
-            format!(
-                "{}|{}|{}",
-                idx,
-                start_ms.round() as i64,
-                primary
-            )
-            .as_bytes(),
-        );
+        let seed = fnv1a32(format!("{}|{}|{}", idx, start_ms.round() as i64, primary).as_bytes());
         lines.push(LyricLine {
             start_ms,
             sing_end_ms: start_ms + dur_ms,
             end_ms: start_ms + dur_ms,
             primary_text: primary,
-            secondary_text: secondary,
+            secondary_text: String::new(),
             is_enhanced_lrc: !words.is_empty(),
             is_empty: false,
             words,
@@ -523,7 +638,10 @@ pub fn parse_krc(krc: &str, translation_lrc: Option<&str>) -> LyricDocument {
             lines[i].sing_end_ms = lines[i].start_ms + 100.0;
         }
     }
-    LyricDocument { lines }
+    LyricDocument {
+        lines,
+        offset_ms: 0.,
+    }
 }
 
 /// Returns [glyphStartMs, glyphEndMs] for `char_index` (in Unicode scalars) of `line.primary_text`.
@@ -553,6 +671,92 @@ pub fn get_primary_glyph_timing(line: &LyricLine, char_index: usize) -> (f64, f6
         }
     }
     (line.start_ms, line.sing_end_ms)
+}
+
+#[derive(Clone, Copy)]
+struct GlyphTiming {
+    enter_start_ms: f64,
+    enter_duration_ms: f64,
+    exit_start_ms: f64,
+    exit_duration_ms: f64,
+}
+
+fn glyph_timing(
+    item: &ActiveLine,
+    cfg: &MotionConfig,
+    glyph_index: usize,
+    total_glyphs: usize,
+    is_secondary: bool,
+) -> GlyphTiming {
+    let line = item.line;
+    let enter_duration_ms = cfg.enter_duration_ms().max(1.0);
+    let total_exit_duration_ms = (item.visible_end_ms - item.hold_end_ms).max(1.0);
+    let active_span = (item.hold_end_ms - line.start_ms).max(150.0);
+
+    let mut enter_start_ms = line.start_ms;
+    if cfg.animation_mode != AnimationMode::Classic {
+        let max_cascade_span = (active_span * 0.48).clamp(120.0, 1400.0);
+        let step_ms = if total_glyphs > 1 {
+            (f64::from(cfg.char_stagger_ms) / f64::from(cfg.enter_speed.max(0.25)))
+                .min(max_cascade_span / (total_glyphs - 1) as f64)
+        } else {
+            0.0
+        };
+        let linear_start = line.start_ms + glyph_index as f64 * step_ms;
+        if line.is_enhanced_lrc && !is_secondary {
+            let (word_start, _) = get_primary_glyph_timing(line, glyph_index);
+            let max_safe = (item.hold_end_ms - enter_duration_ms - 40.0).max(line.start_ms);
+            enter_start_ms = word_start.clamp(line.start_ms, max_safe);
+        } else {
+            enter_start_ms = linear_start;
+        }
+    }
+
+    let mut exit_start_ms = item.hold_end_ms;
+    let mut exit_duration_ms = total_exit_duration_ms;
+    if cfg.animation_mode != AnimationMode::Classic {
+        let ratio = if total_glyphs > 1 {
+            glyph_index as f64 / (total_glyphs - 1) as f64
+        } else {
+            0.0
+        };
+        exit_start_ms = item.hold_end_ms + ratio * 0.38 * total_exit_duration_ms;
+        exit_duration_ms = (total_exit_duration_ms * 0.62).max(1.0);
+    }
+
+    GlyphTiming {
+        enter_start_ms,
+        enter_duration_ms,
+        exit_start_ms,
+        exit_duration_ms,
+    }
+}
+
+fn lane_entry_complete_ms(
+    item: &ActiveLine,
+    cfg: &MotionConfig,
+    is_secondary: bool,
+) -> Option<f64> {
+    let text = if is_secondary {
+        if item.line.secondary_text.is_empty()
+            || item.line.secondary_text.trim() == item.line.primary_text.trim()
+        {
+            return None;
+        }
+        &item.line.secondary_text
+    } else {
+        &item.line.primary_text
+    };
+    let mut total_glyphs = 0usize;
+    let mut last_glyph = None;
+    for letter in text.chars().take(512) {
+        if !letter.is_whitespace() {
+            last_glyph = Some(total_glyphs);
+        }
+        total_glyphs += 1;
+    }
+    let timing = glyph_timing(item, cfg, last_glyph?, total_glyphs, is_secondary);
+    Some(timing.enter_start_ms + timing.enter_duration_ms)
 }
 
 pub fn evaluate<'a>(
@@ -595,22 +799,24 @@ pub fn evaluate<'a>(
     out
 }
 
-/// True while every active line is fully entered and still holding with no shake
-/// motion, so redrawing the same frame would be wasted work.
-pub fn hold_is_static(active: &[ActiveLine], position_ms: f64, cfg: &MotionConfig) -> bool {
-    if cfg.shake_frequency > 0.0 || active.is_empty() {
+/// True while every active line is fully entered and still holding (no entry or exit motion).
+pub fn hold_phase(active: &[ActiveLine], position_ms: f64, cfg: &MotionConfig) -> bool {
+    if active.is_empty() {
         return false;
     }
-    let enter_dur = cfg.enter_duration_ms();
     active.iter().all(|item| {
-        let line = item.line;
-        let entered_by = if line.is_enhanced_lrc {
-            line.sing_end_ms + enter_dur
-        } else {
-            line.start_ms + 1700.0
-        };
+        let entered_by = [false, true]
+            .into_iter()
+            .filter_map(|secondary| lane_entry_complete_ms(item, cfg, secondary))
+            .fold(f64::NEG_INFINITY, f64::max);
         position_ms >= entered_by && position_ms < item.hold_end_ms
     })
+}
+
+/// True while every active line is holding with no shake motion, so redrawing the
+/// same frame would be wasted work.
+pub fn hold_is_static(active: &[ActiveLine], position_ms: f64, cfg: &MotionConfig) -> bool {
+    cfg.shake_frequency <= 0.0 && hold_phase(active, position_ms, cfg)
 }
 
 #[inline]
@@ -648,6 +854,7 @@ fn ease_out_cubic(t: f64) -> f32 {
 }
 
 /// Stateless per-glyph motion: same (position, line, config, glyph) always gives the same state.
+#[cfg(test)]
 pub fn glyph_state(
     position_ms: f64,
     item: &ActiveLine,
@@ -656,75 +863,61 @@ pub fn glyph_state(
     total_glyphs: usize,
     is_secondary: bool,
 ) -> GlyphState {
+    let noise = GlyphNoise::new(item.line.deterministic_seed, glyph_index, is_secondary);
+    glyph_state_with_noise(
+        position_ms,
+        item,
+        cfg,
+        glyph_index,
+        total_glyphs,
+        is_secondary,
+        &noise,
+    )
+}
+
+pub(super) fn glyph_state_with_noise(
+    position_ms: f64,
+    item: &ActiveLine,
+    cfg: &MotionConfig,
+    glyph_index: usize,
+    total_glyphs: usize,
+    is_secondary: bool,
+    noise: &GlyphNoise,
+) -> GlyphState {
     let line = item.line;
     let mut state = GlyphState {
         scale: 1.0,
         ..Default::default()
     };
 
-    let enter_dur = cfg.enter_duration_ms().max(1.0);
-    let total_exit_dur = (item.visible_end_ms - item.hold_end_ms).max(1.0);
-    let active_span = (item.hold_end_ms - line.start_ms).max(150.0);
-
-    let mut char_enter_start = line.start_ms;
-    if cfg.animation_mode != AnimationMode::Classic {
-        let max_cascade_span = (active_span * 0.48).clamp(120.0, 1400.0);
-        let step_ms = if total_glyphs > 1 {
-            (f64::from(cfg.char_stagger_ms) / f64::from(cfg.enter_speed.max(0.25)))
-                .min(max_cascade_span / (total_glyphs - 1) as f64)
-        } else {
-            0.0
-        };
-        let linear_start = line.start_ms + glyph_index as f64 * step_ms;
-        if line.is_enhanced_lrc && !is_secondary {
-            let (word_start, _) = get_primary_glyph_timing(line, glyph_index);
-            let max_safe = (item.hold_end_ms - enter_dur - 40.0).max(line.start_ms);
-            char_enter_start = word_start.clamp(line.start_ms, max_safe);
-        } else {
-            char_enter_start = linear_start;
-        }
-    }
-
-    let enter_p = ((position_ms - char_enter_start) / enter_dur).clamp(0.0, 1.0);
+    let timing = glyph_timing(item, cfg, glyph_index, total_glyphs, is_secondary);
+    let enter_p =
+        ((position_ms - timing.enter_start_ms) / timing.enter_duration_ms).clamp(0.0, 1.0);
     let enter_ease = ease_out_cubic(enter_p);
-
-    let mut char_exit_start = item.hold_end_ms;
-    let mut char_exit_dur = total_exit_dur;
-    if cfg.animation_mode != AnimationMode::Classic {
-        let ratio = if total_glyphs > 1 {
-            glyph_index as f64 / (total_glyphs - 1) as f64
-        } else {
-            0.0
-        };
-        char_exit_start = item.hold_end_ms + ratio * 0.38 * total_exit_dur;
-        char_exit_dur = (total_exit_dur * 0.62).max(1.0);
-    }
-    let exit_p = ((position_ms - char_exit_start) / char_exit_dur).clamp(0.0, 1.0);
+    let exit_p = ((position_ms - timing.exit_start_ms) / timing.exit_duration_ms).clamp(0.0, 1.0);
 
     if enter_p <= 0.001 || exit_p >= 0.999 {
         return GlyphState::default();
     }
 
-    let lane_salt: u64 = if is_secondary {
-        0xD6E8_FEB8_6659_FD93
-    } else {
-        0xA076_1D64_78BD_642F
-    };
     let seed = line.deterministic_seed;
-    let ph1 = hash_unit(seed, glyph_index, lane_salt ^ 1) * 2.0 * std::f32::consts::PI;
-    let ph2 = hash_unit(seed, glyph_index, lane_salt ^ 2) * 2.0 * std::f32::consts::PI;
-    let ph3 = hash_unit(seed, glyph_index, lane_salt ^ 3) * 2.0 * std::f32::consts::PI;
-    let ph4 = hash_unit(seed, glyph_index, lane_salt ^ 4) * 2.0 * std::f32::consts::PI;
-    let h_drift = hash_signed(seed, glyph_index, lane_salt ^ 5);
-    let h_rot_sign = if hash_unit(seed, glyph_index, lane_salt ^ 6) >= 0.5 {
-        1.0
-    } else {
-        -1.0
-    };
-    let h_rot_mag = hash_unit(seed, glyph_index, lane_salt ^ 7);
+    let GlyphNoise {
+        ph1,
+        ph2,
+        ph3,
+        ph4,
+        h_drift,
+        h_rot_sign,
+        h_rot_mag,
+        lane_salt,
+    } = *noise;
 
     let sec_scale = if is_secondary { 0.65 } else { 1.0 };
-    let bounce = if cfg.shake_frequency > 0.0 { cfg.bounce_strength * sec_scale } else { 0.0 };
+    let bounce = if cfg.shake_frequency > 0.0 {
+        cfg.bounce_strength * sec_scale
+    } else {
+        0.0
+    };
     let shake_freq = cfg.shake_frequency.clamp(0.0, 3.0);
     let time_sec = (position_ms * 0.001) as f32;
     let hold_weight = (enter_p * (1.0 - exit_p)) as f32;
@@ -732,38 +925,53 @@ pub fn glyph_state(
     match cfg.animation_mode {
         AnimationMode::Classic => {
             state.offset_y = (1.0 - enter_ease) * -10.0;
-            state.offset_y +=
-                (time_sec * 4.2 * shake_freq + glyph_index as f32 * 0.45).sin() * 2.2 * bounce * hold_weight;
+            if bounce != 0.0 {
+                state.offset_y += (time_sec * 4.2 * shake_freq + glyph_index as f32 * 0.45).sin()
+                    * 2.2
+                    * bounce
+                    * hold_weight;
+            }
             state.offset_y += exit_p as f32 * 14.0;
             state.scale = 0.94 + 0.06 * enter_ease;
             state.opacity = enter_ease * (1.0 - smoothstep(0.0, 1.0, exit_p) as f32);
         }
         AnimationMode::RippleWave => {
             state.offset_y = (1.0 - enter_ease) * 16.0;
-            state.offset_y +=
-                (time_sec * 5.8 * shake_freq - glyph_index as f32 * 0.52).sin() * 6.2 * bounce * hold_weight;
+            if bounce != 0.0 {
+                state.offset_y += (time_sec * 5.8 * shake_freq - glyph_index as f32 * 0.52).sin()
+                    * 6.2
+                    * bounce
+                    * hold_weight;
+            }
             state.offset_y -= exit_p as f32 * 6.0;
             state.scale = (0.78 + 0.22 * enter_ease) * (1.0 - 0.12 * exit_p as f32);
             state.opacity = enter_ease * (1.0 - smoothstep(0.05, 1.0, exit_p) as f32);
         }
         AnimationMode::RippleShake => {
             state.scale = (0.72 + 0.28 * enter_ease) * (1.0 - 0.14 * exit_p as f32);
-            let jitter_x = ((time_sec * 22.0 * shake_freq + ph1).sin()
-                + 0.6 * (time_sec * 37.0 * shake_freq + ph2).cos())
-                * 1.45;
-            let jitter_y = ((time_sec * 29.0 * shake_freq + ph3).cos()
-                + 0.6 * (time_sec * 43.0 * shake_freq + ph4).sin())
-                * 1.45;
-            state.offset_x = jitter_x * bounce * hold_weight;
-            state.offset_y = (1.0 - enter_ease) * 8.0 + jitter_y * bounce * hold_weight;
-            state.rotation_deg =
-                (time_sec * 18.0 * shake_freq + ph1).sin() * 1.5 * bounce * hold_weight;
+            state.offset_y = (1.0 - enter_ease) * 8.0;
+            if bounce != 0.0 {
+                let jitter_x = ((time_sec * 22.0 * shake_freq + ph1).sin()
+                    + 0.6 * (time_sec * 37.0 * shake_freq + ph2).cos())
+                    * 1.45;
+                let jitter_y = ((time_sec * 29.0 * shake_freq + ph3).cos()
+                    + 0.6 * (time_sec * 43.0 * shake_freq + ph4).sin())
+                    * 1.45;
+                state.offset_x = jitter_x * bounce * hold_weight;
+                state.offset_y += jitter_y * bounce * hold_weight;
+                state.rotation_deg =
+                    (time_sec * 18.0 * shake_freq + ph1).sin() * 1.5 * bounce * hold_weight;
+            }
             state.opacity = enter_ease * (1.0 - smoothstep(0.05, 1.0, exit_p) as f32);
         }
         AnimationMode::FallWave => {
             state.offset_y = (1.0 - enter_ease) * 16.0;
-            state.offset_y +=
-                (time_sec * 5.8 * shake_freq - glyph_index as f32 * 0.52).sin() * 6.0 * bounce * hold_weight;
+            if bounce != 0.0 {
+                state.offset_y += (time_sec * 5.8 * shake_freq - glyph_index as f32 * 0.52).sin()
+                    * 6.0
+                    * bounce
+                    * hold_weight;
+            }
             let ex = exit_p as f32;
             state.offset_y += ex * ex * cfg.fall_distance_px * sec_scale;
             state.offset_x += h_drift * 10.0 * ex * sec_scale;
@@ -774,22 +982,38 @@ pub fn glyph_state(
         AnimationMode::FallShake => {
             let punch = 0.08 * (enter_p as f32 * std::f32::consts::PI).sin();
             state.scale = 0.70 + 0.30 * enter_ease + punch;
-            let jitter_x = ((time_sec * 21.0 * shake_freq + ph1).sin()
-                + 0.65 * (time_sec * 35.0 * shake_freq + ph2).cos())
-                * 1.55;
-            let jitter_y = ((time_sec * 27.0 * shake_freq + ph3).cos()
-                + 0.65 * (time_sec * 41.0 * shake_freq + ph4).sin())
-                * 1.55;
-            state.offset_x = jitter_x * bounce * hold_weight;
-            state.offset_y = (1.0 - enter_ease) * 10.0 + jitter_y * bounce * hold_weight;
-            state.rotation_deg =
-                (time_sec * 16.0 * shake_freq + ph2).sin() * 1.8 * bounce * hold_weight;
+            if cfg.entrance == Entrance::Rise {
+                state.offset_y = (1.0 - enter_ease) * 10.0;
+            }
+            if bounce != 0.0 {
+                let jitter_x = ((time_sec * 21.0 * shake_freq + ph1).sin()
+                    + 0.65 * (time_sec * 35.0 * shake_freq + ph2).cos())
+                    * 1.55;
+                let jitter_y = ((time_sec * 27.0 * shake_freq + ph3).cos()
+                    + 0.65 * (time_sec * 41.0 * shake_freq + ph4).sin())
+                    * 1.55;
+                state.offset_x = jitter_x * bounce * hold_weight;
+                state.offset_y += jitter_y * bounce * hold_weight;
+                state.rotation_deg =
+                    (time_sec * 16.0 * shake_freq + ph2).sin() * 1.8 * bounce * hold_weight;
+            }
             let ex = exit_p as f32;
             state.offset_y += ex * ex * cfg.fall_distance_px * sec_scale;
             state.offset_x += h_drift * 14.0 * ex * sec_scale;
             state.rotation_deg += h_rot_sign * (8.0 + 18.0 * h_rot_mag) * ex;
             state.scale *= 1.0 - 0.08 * ex;
             state.opacity = enter_ease * (1.0 - smoothstep(0.28, 1.0, exit_p) as f32);
+            if cfg.entrance == Entrance::Meteor && enter_p < 1.0 {
+                let remaining = 1. - enter_p as f32;
+                let distance = remaining * remaining;
+                let dx = METEOR_DRIFT * h_drift;
+                let dy = -METEOR_HEIGHT * (0.65 + 0.35 * h_rot_mag);
+                state.offset_x += dx * distance;
+                state.offset_y += dy * distance;
+                state.rotation_deg += h_drift * 22. * distance;
+                state.trail = (dx * remaining * 0.06, dy * remaining * 0.06);
+                state.opacity *= smoothstep(0., 0.16, enter_p) as f32;
+            }
         }
     }
 
@@ -822,6 +1046,26 @@ pub fn glyph_state(
 mod tests {
     use super::*;
 
+    #[test]
+    fn meteor_paths_converge_and_preserve_exit() {
+        let doc = parse_lrc("[00:00.00]Stars\n[00:03.00]Sky");
+        let cfg = MotionConfig {
+            entrance: Entrance::Meteor,
+            shake_frequency: 0.,
+            ..Default::default()
+        };
+        let item = evaluate(&doc, 0., &cfg)[0];
+        let first = glyph_state(140., &item, &cfg, 0, 5, false);
+        let second = glyph_state(140., &item, &cfg, 1, 5, false);
+        assert!(first.offset_y < 0. && first.trail.1 < 0.);
+        assert_ne!(first.offset_x, second.offset_x);
+        let landed = glyph_state(600., &item, &cfg, 4, 5, false);
+        assert_eq!((landed.offset_x, landed.offset_y), (0., 0.));
+        assert_eq!(landed.trail, (0., 0.));
+        let exit = glyph_state(item.hold_end_ms + 250., &item, &cfg, 0, 5, false);
+        assert!(exit.offset_y > 0. && exit.is_scrambled);
+    }
+
     const KRC: &str = "[600,1990]<0,310,0>I <310,410,0>am <720,410,0>flesh <1130,170,0>and <1300,280,0>I <1580,210,0>am <1790,200,0>bone.\n[2800,2540]<0,370,0>Rise <370,360,0>up <730,360,0>ting <1090,330,0>ting <1420,360,0>like <1780,280,0>glitter <2060,210,0>and <2270,270,0>gold.";
     const TRANS: &str = "[00:00.60]我是血肉之躯\n[00:02.80]缓缓站起 铮铮作响";
 
@@ -842,6 +1086,18 @@ mod tests {
         assert_eq!((s, e), (600.0, 755.0));
         assert_eq!(doc.lines[1].start_ms, 2800.0);
         assert_eq!(doc.lines[1].secondary_text, "缓缓站起 铮铮作响");
+    }
+
+    #[test]
+    fn lrc_offsets_move_words_and_translations_together() {
+        let mut doc = parse_lrc("[00:01.00]<00:01.00>Blue <00:02.00>sky\n[offset:+350]");
+        add_translation(&mut doc, "[00:01.00]蓝天");
+        assert_eq!(doc.lines[0].start_ms, 650.);
+        assert_eq!(doc.lines[0].words[1].start_ms, 1650.);
+        assert_eq!(doc.lines[0].secondary_text, "蓝天");
+        let delayed = parse_lrc("[Offset: -200]\n[00:01.00]Moon");
+        assert_eq!(delayed.lines[0].start_ms, 1200.);
+        assert!(evaluate(&delayed, 1100., &MotionConfig::default()).is_empty());
     }
 
     #[test]
@@ -886,7 +1142,11 @@ mod tests {
         assert_eq!(line.len(), 1);
         assert_eq!(line[0].hold_end_ms, 7000.0);
         assert_eq!(line[0].visible_end_ms, 7950.0);
-        assert!(evaluate(&doc, 7949.0, &cfg).iter().any(|a| a.line.line_index == 0));
+        assert!(
+            evaluate(&doc, 7949.0, &cfg)
+                .iter()
+                .any(|a| a.line.line_index == 0)
+        );
         assert!(evaluate(&doc, 7950.0, &cfg).is_empty());
     }
 
@@ -897,10 +1157,97 @@ mod tests {
         let mut cfg = MotionConfig::default();
         let active = evaluate(&doc, 3200.0, &cfg);
         assert_eq!(active.len(), 1);
+        assert!(hold_phase(&active, 3200.0, &cfg));
         assert!(!hold_is_static(&active, 3200.0, &cfg));
         cfg.shake_frequency = 0.0;
         assert!(hold_is_static(&active, 3200.0, &cfg));
+        assert!(hold_phase(&active, 3200.0, &cfg));
+        assert!(!hold_phase(&active, 3650.0, &cfg));
         assert!(!hold_is_static(&active, 3650.0, &cfg));
+    }
+
+    #[test]
+    fn zero_shake_removes_jitter_without_removing_fall() {
+        let doc = parse_lrc("[00:00.00]Hello world\n[00:20.00]next\n");
+        let cfg = MotionConfig {
+            shake_frequency: 0.0,
+            ..Default::default()
+        };
+        let active = evaluate(&doc, 500.0, &cfg);
+        let item = active[0];
+        let total = item.line.primary_text.chars().count();
+        let entering = glyph_state(500.0, &item, &cfg, 0, total, false);
+        assert_eq!(entering.offset_x, 0.0);
+        assert_eq!(entering.rotation_deg, 0.0);
+        let falling = glyph_state(
+            item.hold_end_ms + (item.visible_end_ms - item.hold_end_ms) * 0.6,
+            &item,
+            &cfg,
+            0,
+            total,
+            false,
+        );
+        assert!(falling.rotation_deg.abs() > 0.0);
+    }
+
+    #[test]
+    fn hold_waits_for_slow_long_primary_entry() {
+        let doc = parse_lrc(
+            "[00:00.00]abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ\n[00:20.00]next\n",
+        );
+        let cfg = MotionConfig {
+            enter_speed: 0.25,
+            shake_frequency: 0.0,
+            ..Default::default()
+        };
+        let active = evaluate(&doc, 1800.0, &cfg);
+        assert_eq!(active.len(), 1);
+        let item = active[0];
+        let total = item.line.primary_text.chars().count();
+        let last = total - 1;
+        assert!(glyph_state(1800.0, &item, &cfg, last, total, false).opacity < 1.0);
+        assert!(!hold_phase(&active, 1800.0, &cfg));
+        assert!(hold_phase(&active, 2500.0, &cfg));
+    }
+
+    #[test]
+    fn hold_waits_for_slow_bilingual_secondary_entry() {
+        let doc = parse_lrc(
+            "[00:00.00]Hi\n\
+             [00:00.00]abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ\n\
+             [00:20.00]next\n",
+        );
+        let cfg = MotionConfig {
+            enter_speed: 0.25,
+            shake_frequency: 0.0,
+            ..Default::default()
+        };
+        let active = evaluate(&doc, 1800.0, &cfg);
+        assert_eq!(active.len(), 1);
+        let item = active[0];
+        let total = item.line.secondary_text.chars().count();
+        let last = total - 1;
+        assert!(glyph_state(1800.0, &item, &cfg, last, total, true).opacity < 1.0);
+        assert!(!hold_phase(&active, 1800.0, &cfg));
+        assert!(hold_phase(&active, 2500.0, &cfg));
+    }
+
+    #[test]
+    fn hold_uses_actual_enhanced_glyph_completion() {
+        let doc = parse_lrc("[00:00.00]<00:00.00>Hello <00:02.00>world\n[00:20.00]next\n");
+        let cfg = MotionConfig {
+            enter_speed: 0.25,
+            shake_frequency: 0.0,
+            ..Default::default()
+        };
+        let active = evaluate(&doc, 7600.0, &cfg);
+        assert_eq!(active.len(), 1);
+        let item = active[0];
+        let total = item.line.primary_text.chars().count();
+        let last = total - 1;
+        assert!(glyph_state(7600.0, &item, &cfg, last, total, false).opacity < 1.0);
+        assert!(!hold_phase(&active, 7600.0, &cfg));
+        assert!(hold_phase(&active, 8000.0, &cfg));
     }
 
     #[test]
@@ -914,6 +1261,9 @@ mod tests {
         let _ = glyph_state(30000.0, &item, &cfg, 0, 24, false);
         let b = glyph_state(900.0, &item, &cfg, 3, 24, false);
         assert_eq!(format!("{a:?}"), format!("{b:?}"));
+        let noise = GlyphNoise::new(item.line.deterministic_seed, 3, false);
+        let cached = glyph_state_with_noise(900.0, &item, &cfg, 3, 24, false, &noise);
+        assert_eq!(format!("{a:?}"), format!("{cached:?}"));
         let first = glyph_state(900.0, &item, &cfg, 0, 24, false);
         let last = glyph_state(900.0, &item, &cfg, 23, 24, false);
         assert!(first.opacity > 0.0);

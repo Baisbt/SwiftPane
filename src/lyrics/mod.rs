@@ -4,16 +4,23 @@
 //! While playing, the lyric clock interpolates `Position + (now - LastUpdatedTime) * rate`
 //! so it advances with the music. Pausing plays the current lines' exit animation and then
 //! hides them; resuming or seeking re-anchors to the real position. Track changes reload lyrics.
-//! Rendering runs while a line is active or exiting (30 fps); idle loops sleep.
+//! Animation runs at about 25 fps for entry/exit and 20 fps while shaking;
+//! static holds skip redraws, and idle loops sleep.
 
 mod config;
 mod engine;
+mod krc;
 mod layout;
+mod netease;
 mod overlay;
+mod player;
+mod progress;
+mod qq;
 mod soda;
+mod source;
 mod text;
 
-pub(crate) use config::{Direction, Parameter, Preferences};
+pub(crate) use config::{Direction, Entrance, Parameter, Preferences};
 
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -28,9 +35,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use engine::{ActiveLine, LyricDocument, MotionConfig};
 use overlay::Overlay;
+use player::Player;
 
 const FPS_INTERVAL_MS: u64 = 40;
+const HOLD_INTERVAL_MS: u64 = 50;
+const STATIC_INTERVAL_MS: u64 = 100;
 const IDLE_INTERVAL_MS: u64 = 200;
+const PLAYBACK_INTERVAL_MS: u64 = 80;
 const SCAN_INTERVAL_MS: u64 = 500;
 const META_INTERVAL_MS: u64 = 1000;
 
@@ -50,74 +61,67 @@ fn filetime_now() -> i64 {
     (d.as_secs() as i64 + 11_644_473_600) * 10_000_000 + i64::from(d.subsec_nanos() / 100)
 }
 
-fn is_browser(lower: &str) -> bool {
-    [
-        "msedge",
-        "microsoft-edge",
-        "chrome",
-        "firefox",
-        "opera",
-        "brave",
-        "vivaldi",
-        "browser",
-    ]
-    .iter()
-    .any(|k| lower.contains(k))
-}
-
-fn is_music_app(lower: &str) -> bool {
-    [
-        "汽水",
-        "soda",
-        "云音乐",
-        "cloudmusic",
-        "netease",
-        "网易",
-        "qq音乐",
-        "qqmusic",
-        "kugou",
-        "酷狗",
-        "kuwo",
-        "酷我",
-        "spotify",
-        "apple",
-        "itunes",
-        "foobar",
-        "musicbee",
-        "aimp",
-        "potplayer",
-        "tidal",
-        "deezer",
-        "amazon",
-        "migu",
-        "咪咕",
-        "千千",
-        "music",
-    ]
-    .iter()
-    .any(|k| lower.contains(k))
-}
-
-fn is_soda_app(app: &str) -> bool {
-    let lower = app.to_lowercase();
-    lower.contains("汽水") || lower.contains("soda")
-}
-
 struct Chosen {
     session: Session,
     app: String,
+    player: Player,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Timeline {
+    position_ms: f64,
+    duration_ms: f64,
+    last_updated_ft: i64,
+}
+
+impl Timeline {
+    fn read(session: &Session) -> Option<Self> {
+        let timeline = session.GetTimelineProperties().ok()?;
+        let start = timeline.StartTime().map_or(0, |time| time.Duration);
+        let mut end = timeline.EndTime().map_or(0, |time| time.Duration);
+        if end <= start {
+            end = timeline.MaxSeekTime().map_or(0, |time| time.Duration);
+        }
+        Some(Self::from_ticks(
+            start,
+            end,
+            timeline.Position().map_or(i64::MIN, |time| time.Duration),
+            timeline
+                .LastUpdatedTime()
+                .map_or(0, |time| time.UniversalTime),
+        ))
+    }
+
+    fn from_ticks(start: i64, end: i64, position: i64, updated: i64) -> Self {
+        Self {
+            position_ms: position.saturating_sub(start) as f64 / 10_000.,
+            duration_ms: end.saturating_sub(start).max(0) as f64 / 10_000.,
+            last_updated_ft: updated,
+        }
+    }
+
+    fn has_position(&self) -> bool {
+        self.position_ms > 0.
+            || (self.position_ms == 0. && self.duration_ms > 0. && self.last_updated_ft > 0)
+    }
+}
+
+#[derive(Clone, Default, PartialEq, Eq)]
+struct Track {
+    title: String,
+    artist: String,
+    netease_id: Option<u64>,
 }
 
 struct Smtc {
     manager: SessionManager,
     chosen: Option<Chosen>,
+    last_poll: Option<Instant>,
     last_scan: Option<Instant>,
     last_meta: Option<Instant>,
-    title: String,
-    artist: String,
-    position_ms: f64,
-    duration_ms: f64,
-    last_updated_ft: i64,
+    track: Track,
+    timeline: Timeline,
+    progress: progress::SeekBar,
     playing: bool,
     rate: f64,
     valid: bool,
@@ -125,145 +129,172 @@ struct Smtc {
 
 impl Smtc {
     fn new() -> Option<Self> {
-        let manager = SessionManager::RequestAsync().ok()?.join().ok()?;
         Some(Self {
-            manager,
+            manager: SessionManager::RequestAsync().ok()?.join().ok()?,
             chosen: None,
+            last_poll: None,
             last_scan: None,
             last_meta: None,
-            title: String::new(),
-            artist: String::new(),
-            position_ms: 0.0,
-            duration_ms: 0.0,
-            last_updated_ft: 0,
+            track: Track::default(),
+            timeline: Timeline::default(),
+            progress: progress::SeekBar::default(),
             playing: false,
             rate: 1.0,
             valid: false,
         })
     }
 
-    fn app(&self) -> &str {
-        self.chosen.as_ref().map(|c| c.app.as_str()).unwrap_or("")
-    }
-
-    fn pick_session(manager: &SessionManager) -> Option<Chosen> {
-        let sessions = manager.GetSessions().ok()?;
-        let mut best: Option<(i32, Chosen)> = None;
-        for i in 0..sessions.Size().unwrap_or(0) {
-            let Ok(session) = sessions.GetAt(i) else {
+    fn pick_session(&self) -> Option<Chosen> {
+        let sessions = self.manager.GetSessions().ok()?;
+        let current = self.manager.GetCurrentSession().ok();
+        let mut best = None;
+        for index in 0..sessions.Size().unwrap_or(0) {
+            let Ok(session) = sessions.GetAt(index) else {
+                continue;
+            };
+            let Ok(info) = session.GetPlaybackInfo() else {
+                continue;
+            };
+            let Ok(status @ (PlaybackStatus::Playing | PlaybackStatus::Paused)) =
+                info.PlaybackStatus()
+            else {
                 continue;
             };
             let app = session
                 .SourceAppUserModelId()
-                .map(|h| h.to_string_lossy())
-                .unwrap_or_default();
-            let lower = app.to_lowercase();
-            if is_browser(&lower) {
+                .unwrap_or_default()
+                .to_string_lossy();
+            let kind = info.PlaybackType().and_then(|value| value.Value()).ok();
+            let Some(player) = Player::identify(&app, kind) else {
                 continue;
-            }
-            let status = session
-                .GetPlaybackInfo()
-                .ok()
-                .and_then(|info| info.PlaybackStatus().ok())
-                .map(|s| s.0)
-                .unwrap_or(0);
-            let playing = status == PlaybackStatus::Playing.0;
-            let paused = status == PlaybackStatus::Paused.0;
-            let known = is_music_app(&lower);
-            if !playing && !(known && paused) {
-                continue;
-            }
-            let mut score = if known { 20 } else { 0 };
-            if playing {
-                score += 50;
-            } else if paused {
-                score += 10;
-            }
-            if best.as_ref().map_or(true, |(b, _)| score > *b) {
-                best = Some((score, Chosen { session, app }));
+            };
+            let rank = (
+                status == PlaybackStatus::Playing,
+                current.as_ref() == Some(&session),
+                Timeline::read(&session).is_some_and(|sample| sample.has_position()),
+                self.chosen
+                    .as_ref()
+                    .is_some_and(|previous| previous.session == session),
+            );
+            if best.as_ref().is_none_or(|(previous, _)| rank > *previous) {
+                best = Some((
+                    rank,
+                    Chosen {
+                        session,
+                        app,
+                        player,
+                    },
+                ));
             }
         }
-        best.map(|(_, c)| c)
+        best.map(|(_, chosen)| chosen)
     }
 
     fn poll(&mut self) {
         let now = Instant::now();
-        let rescan = self.last_scan.map_or(true, |t| {
-            now.duration_since(t) >= Duration::from_millis(SCAN_INTERVAL_MS)
-        });
-        if rescan {
+        if self.last_poll.is_some_and(|last| {
+            now.duration_since(last) < Duration::from_millis(PLAYBACK_INTERVAL_MS)
+        }) {
+            return;
+        }
+        self.last_poll = Some(now);
+        if self
+            .last_scan
+            .is_none_or(|last| now.duration_since(last) >= Duration::from_millis(SCAN_INTERVAL_MS))
+        {
             self.last_scan = Some(now);
-            let next = Self::pick_session(&self.manager);
-            if next.as_ref().map(|item| item.app.as_str())
-                != self.chosen.as_ref().map(|item| item.app.as_str())
+            let next = self.pick_session();
+            if next.as_ref().map(|item| &item.app) != self.chosen.as_ref().map(|item| &item.app) {
+                self.track = Track::default();
+                self.last_meta = None;
+                self.progress = progress::SeekBar::default();
+            } else if next.as_ref().map(|item| &item.session)
+                != self.chosen.as_ref().map(|item| &item.session)
             {
-                self.title.clear();
-                self.artist.clear();
                 self.last_meta = None;
             }
             self.chosen = next;
         }
+        self.valid = false;
         let Some(chosen) = self.chosen.as_ref() else {
-            self.valid = false;
             return;
         };
         let Ok(info) = chosen.session.GetPlaybackInfo() else {
             self.chosen = None;
-            self.valid = false;
             return;
         };
-        let status = info.PlaybackStatus().map(|s| s.0).unwrap_or(0);
-        let rate = info
-            .PlaybackRate()
-            .ok()
-            .and_then(|r| r.Value().ok())
-            .unwrap_or(1.0);
-        let Ok(tl) = chosen.session.GetTimelineProperties() else {
-            self.valid = false;
+        let Ok(status @ (PlaybackStatus::Playing | PlaybackStatus::Paused)) = info.PlaybackStatus()
+        else {
             return;
         };
-        let position_ms = tl
-            .Position()
-            .map(|t| t.Duration as f64 / 10_000.0)
-            .unwrap_or(0.0);
-        let end_ms = tl
-            .EndTime()
-            .map(|t| t.Duration as f64 / 10_000.0)
-            .unwrap_or(0.0);
-        let start_ms = tl
-            .StartTime()
-            .map(|t| t.Duration as f64 / 10_000.0)
-            .unwrap_or(0.0);
-        let last_updated_ft = tl.LastUpdatedTime().map(|d| d.UniversalTime).unwrap_or(0);
-
-        if (self.duration_ms - (end_ms - start_ms)).abs() > 1.
-            || (position_ms < 1000. && self.last_updated_ft != last_updated_ft)
-            || self.last_meta.map_or(true, |t| {
-                now.duration_since(t) >= Duration::from_millis(META_INTERVAL_MS)
+        let timeline = Timeline::read(&chosen.session).unwrap_or_default();
+        let restarted = timeline.has_position()
+            && ((self.timeline.duration_ms - timeline.duration_ms).abs() > 1.
+                || (timeline.position_ms < 1000. && self.timeline.position_ms >= 1000.));
+        if restarted
+            || self.last_meta.is_none_or(|last| {
+                now.duration_since(last) >= Duration::from_millis(META_INTERVAL_MS)
             })
         {
-            self.last_meta = Some(now);
-            if let Ok(props) = chosen
+            let Ok(props) = chosen
                 .session
                 .TryGetMediaPropertiesAsync()
                 .and_then(|op| op.join())
-            {
-                if let Ok(t) = props.Title() {
-                    self.title = t.to_string_lossy();
-                }
-                if let Ok(a) = props.Artist() {
-                    self.artist = a.to_string_lossy();
-                }
+            else {
+                return;
+            };
+            self.last_meta = Some(now);
+            let title = props.Title().unwrap_or_default().to_string_lossy();
+            let nonempty = |value: windows::core::HSTRING| {
+                let text = value.to_string_lossy();
+                (!text.trim().is_empty()).then_some(text)
+            };
+            let artist = props
+                .Artist()
+                .ok()
+                .and_then(nonempty)
+                .or_else(|| props.AlbumArtist().ok().and_then(nonempty))
+                .or_else(|| props.Subtitle().ok().and_then(nonempty))
+                .unwrap_or_default();
+            let track = Track {
+                title: title.trim().to_owned(),
+                artist: artist.trim().to_owned(),
+                netease_id: if chosen.player == Player::NetEase {
+                    props.Genres().ok().and_then(|genres| {
+                        genres
+                            .into_iter()
+                            .find_map(|genre| netease::genre_id(&genre.to_string_lossy()))
+                    })
+                } else {
+                    None
+                },
+            };
+            if self.track != track {
+                self.track = track;
+                self.progress = progress::SeekBar::default();
             }
         }
-
-        self.position_ms = position_ms.max(0.0);
-        self.duration_ms = (end_ms - start_ms).max(0.0);
-        self.last_updated_ft = last_updated_ft;
-        self.playing = status == PlaybackStatus::Playing.0;
-        self.rate = rate;
-        self.valid = matches!(status, value if value == PlaybackStatus::Playing.0 || value == PlaybackStatus::Paused.0)
-            && (self.duration_ms > 0. || self.position_ms > 0.);
+        if self.track.title.is_empty() {
+            return;
+        }
+        self.playing = status == PlaybackStatus::Playing;
+        self.rate = info
+            .PlaybackRate()
+            .and_then(|rate| rate.Value())
+            .unwrap_or(1.);
+        if timeline.has_position() {
+            self.progress = progress::SeekBar::default();
+            self.timeline = timeline;
+            self.valid = true;
+        } else if let Some(sample) = self.progress.sample(
+            chosen.player,
+            &self.track,
+            self.playing,
+            (timeline.duration_ms > 0.).then_some(timeline.duration_ms),
+        ) {
+            self.timeline = sample;
+            self.valid = true;
+        }
     }
 }
 
@@ -314,14 +345,23 @@ impl Clock {
         } else {
             1.0
         };
-        let changed = !self.valid
+        let same_timestamp = self.valid && self.last_updated_ft == s.last_updated_ft;
+        let moved = (self.last_reported_pos_ms - s.position_ms).abs() > 0.5;
+        let changed = !same_timestamp
             || self.playing != s.playing
-            || (self.last_reported_pos_ms - s.position_ms).abs() > 0.5
-            || self.last_updated_ft != s.last_updated_ft
+            || moved
             || (self.rate - rate).abs() > 0.01;
         if changed {
-            self.anchor_pos_ms = s.position_ms.max(0.0);
-            self.anchor_updated_ft = s.last_updated_ft;
+            self.anchor_pos_ms = if same_timestamp && !moved {
+                self.position_ms(wall_ft)
+            } else {
+                s.position_ms.max(0.0)
+            };
+            self.anchor_updated_ft = if same_timestamp {
+                wall_ft
+            } else {
+                s.last_updated_ft
+            };
             self.anchor_wall_ft = wall_ft;
             self.last_reported_pos_ms = s.position_ms;
             self.last_updated_ft = s.last_updated_ft;
@@ -337,7 +377,7 @@ impl Clock {
             return 0.0;
         }
         let mut pos = if self.playing {
-            let delta = now_ft - self.anchor_updated_ft;
+            let delta = now_ft.saturating_sub(self.anchor_updated_ft);
             // Soda Music only refreshes the SMTC timeline on play/pause/seek, so a valid
             // anchor can legitimately be minutes old while the track keeps playing.
             let max_delta_ft = if self.duration_ms > 0.0 {
@@ -366,9 +406,9 @@ impl Clock {
 impl Smtc {
     fn clock_sample(&self) -> ClockSample {
         ClockSample {
-            position_ms: self.position_ms,
-            duration_ms: self.duration_ms,
-            last_updated_ft: self.last_updated_ft,
+            position_ms: self.timeline.position_ms,
+            duration_ms: self.timeline.duration_ms,
+            last_updated_ft: self.timeline.last_updated_ft,
             playing: self.playing,
             rate: self.rate,
             valid: self.valid,
@@ -401,16 +441,23 @@ fn pause_exit_active<'a>(
     config: &MotionConfig,
 ) -> Vec<ActiveLine<'a>> {
     let exit_duration = config.exit_duration_ms();
-    engine::evaluate(document, position, config)
-        .into_iter()
-        .map(|mut item| {
-            if item.hold_end_ms >= position {
-                item.hold_end_ms = position;
-                item.visible_end_ms = position + exit_duration;
-            }
-            item
-        })
-        .collect()
+    let mut active = engine::evaluate(document, position, config);
+    for item in &mut active {
+        if item.hold_end_ms >= position {
+            item.hold_end_ms = position;
+            item.visible_end_ms = position + exit_duration;
+        }
+    }
+    active
+}
+
+fn motion_config(prefs: &Preferences) -> MotionConfig {
+    MotionConfig {
+        entrance: prefs.entrance,
+        shake_frequency: f32::from(prefs.shake_tenths) / 10.,
+        post_sing_linger_ms: i32::from(prefs.linger_quarters) * 250,
+        ..Default::default()
+    }
 }
 
 fn run(mut prefs: Preferences, updates: Receiver<Preferences>) {
@@ -422,17 +469,22 @@ fn run(mut prefs: Preferences, updates: Receiver<Preferences>) {
     let mut overlay: Option<Overlay> = None;
     let mut smtc = None;
     let mut clock = Clock::new();
-    let mut current: Option<(String, String, String)> = None;
-    let mut doc: Option<LyricDocument> = None;
+    let mut current: Option<(String, Track)> = None;
+    let mut doc = None;
     let mut last_position = None;
     let mut load_attempt = Instant::now();
     let mut load_tries = 0;
+    let mut loaders: [Option<source::Loader>; 2] = [None, None];
+    let mut pending: Option<source::Pending> = None;
     let mut next_screen_check = Instant::now();
     let mut pause_exit: Option<PauseExit> = None;
     let mut was_playing = false;
 
     loop {
         while !prefs.visible || prefs.opacity == 0 {
+            if pending.take().is_some() {
+                load_tries = 0;
+            }
             overlay = None;
             smtc = None;
             clock = Clock::new();
@@ -450,36 +502,51 @@ fn run(mut prefs: Preferences, updates: Receiver<Preferences>) {
         }
         if let Some(source) = smtc.as_mut() {
             source.poll();
-            if source.valid && !source.title.trim().is_empty() {
-                let changed = current.as_ref().is_none_or(|(app, title, artist)| {
-                    app != source.app() || *title != source.title || *artist != source.artist
-                });
+            if let Some(chosen) = source.chosen.as_ref().filter(|_| source.valid) {
+                let changed = current
+                    .as_ref()
+                    .is_none_or(|(app, track)| *app != chosen.app || *track != source.track);
                 if changed {
-                    current = Some((
-                        source.app().to_owned(),
-                        source.title.clone(),
-                        source.artist.clone(),
-                    ));
+                    current = Some((chosen.app.clone(), source.track.clone()));
                     overlay = None;
                     doc = None;
                     clock = Clock::new();
                     last_position = None;
                     load_tries = 0;
+                    pending = None;
                     pause_exit = None;
                     was_playing = false;
                 }
-                if changed
-                    || (doc.is_none()
-                        && load_tries < 5
-                        && source.playing
-                        && load_attempt.elapsed() >= Duration::from_secs(6))
+                if let Some(request) = pending.as_ref() {
+                    match request.reply.try_recv() {
+                        Ok(result) => {
+                            doc = result;
+                            pending = None;
+                            last_position = None;
+                        }
+                        Err(mpsc::TryRecvError::Disconnected) => pending = None,
+                        Err(mpsc::TryRecvError::Empty) => {}
+                    }
+                }
+                if source.playing
+                    && pending.is_none()
+                    && doc.is_none()
+                    && load_tries < 5
+                    && (load_tries == 0 || load_attempt.elapsed() >= Duration::from_secs(6))
                 {
+                    let loader = loaders[usize::from(chosen.player == Player::Qq)]
+                        .get_or_insert_with(source::Loader::new);
+                    pending = Some(loader.request(
+                        chosen.player,
+                        &source.track,
+                        source.timeline.duration_ms,
+                    ));
                     load_attempt = Instant::now();
                     load_tries += 1;
-                    doc = soda::load(&source.title, &source.artist, is_soda_app(source.app()));
                 }
                 clock.update(&source.clock_sample(), filetime_now());
             } else {
+                pending = None;
                 current = None;
                 doc = None;
                 clock = Clock::new();
@@ -504,7 +571,9 @@ fn run(mut prefs: Preferences, updates: Receiver<Preferences>) {
             if !was_playing {
                 // Resume from the current line with a clean layer set instead of
                 // flashing the lines that were on screen before the pause.
-                overlay = None;
+                if let Some(view) = overlay.as_mut() {
+                    view.hide();
+                }
                 last_position = None;
                 fresh_start = true;
             }
@@ -532,12 +601,10 @@ fn run(mut prefs: Preferences, updates: Receiver<Preferences>) {
         }
         was_playing = playing;
 
-        let config = MotionConfig {
-            shake_frequency: f32::from(prefs.shake_tenths) / 10.,
-            ..Default::default()
-        };
+        let config = motion_config(&prefs);
         if let Some(document) = doc.as_ref().filter(|_| clock.valid) {
             if clock.playing {
+                let mut steady_hold = false;
                 if last_position != Some(position) {
                     let mut active = engine::evaluate(document, position, &config);
                     if fresh_start {
@@ -552,13 +619,12 @@ fn run(mut prefs: Preferences, updates: Receiver<Preferences>) {
                             active.push(item);
                         }
                     }
+                    steady_hold = engine::hold_phase(&active, position, &config);
                     if active.is_empty() {
                         if let Some(view) = overlay.as_mut() {
                             view.hide();
                         }
-                    } else if !(overlay.is_some()
-                        && engine::hold_is_static(&active, position, &config))
-                    {
+                    } else {
                         if overlay.is_none() {
                             overlay = Overlay::new(&prefs);
                         }
@@ -571,14 +637,21 @@ fn run(mut prefs: Preferences, updates: Receiver<Preferences>) {
                     last_position = overlay.as_ref().map(|_| position);
                 }
                 if overlay.as_ref().is_some_and(Overlay::has_layers) {
-                    interval = FPS_INTERVAL_MS;
+                    interval = if steady_hold {
+                        if prefs.shake_tenths == 0 {
+                            STATIC_INTERVAL_MS
+                        } else {
+                            HOLD_INTERVAL_MS
+                        }
+                    } else {
+                        FPS_INTERVAL_MS
+                    };
                 }
             } else if let Some(exit) = pause_exit {
                 if exit.done {
                     if let Some(view) = overlay.as_mut() {
                         view.hide();
                     }
-                    overlay = None;
                     last_position = None;
                 } else {
                     let elapsed = exit.started.elapsed().as_secs_f64() * 1000.0;
@@ -626,6 +699,7 @@ fn run(mut prefs: Preferences, updates: Receiver<Preferences>) {
                 let next = updates.try_iter().last().unwrap_or(next);
                 if prefs.size != next.size
                     || prefs.colors != next.colors
+                    || prefs.entrance != next.entrance
                     || prefs.direction != next.direction
                 {
                     overlay = None;
@@ -642,6 +716,99 @@ fn run(mut prefs: Preferences, updates: Receiver<Preferences>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    #[ignore = "Requires both players already playing and QQ lyric network access"]
+    fn live_qq_kugou() {
+        unsafe { RoInitialize(RO_INIT_MULTITHREADED).unwrap() };
+        let sessions = Smtc::new().unwrap().manager.GetSessions().unwrap();
+        let loader = source::Loader::new();
+        let mut passed = 0;
+        for session in sessions {
+            let app = session.SourceAppUserModelId().unwrap().to_string_lossy();
+            let Some(player @ (Player::Qq | Player::KuGou)) = Player::identify(&app, None) else {
+                continue;
+            };
+            let mut source = Smtc::new().unwrap();
+            source.chosen = Some(Chosen {
+                session: session.clone(),
+                app,
+                player,
+            });
+            source.last_scan = Some(Instant::now());
+            source.poll();
+            let start = source.timeline.position_ms;
+            println!(
+                "{} {} valid={} start={start}",
+                source.track.title, source.track.artist, source.valid
+            );
+            let before = Instant::now();
+            let receive = loader.request(player, &source.track, source.timeline.duration_ms);
+            let result = receive
+                .reply
+                .recv_timeout(Duration::from_secs(18))
+                .ok()
+                .flatten();
+            println!(
+                "load={:?} lines/trans={:?}",
+                before.elapsed(),
+                result.as_ref().map(|doc| (
+                    doc.lines.len(),
+                    doc.lines
+                        .iter()
+                        .filter(|line| !line.secondary_text.is_empty())
+                        .count()
+                ))
+            );
+            std::thread::sleep(Duration::from_millis(1300));
+            source.last_scan = Some(Instant::now());
+            source.poll();
+            println!(
+                "position={} duration={}",
+                source.timeline.position_ms, source.timeline.duration_ms
+            );
+            if source.chosen.is_some_and(|chosen| chosen.player == player)
+                && result.is_some()
+                && source.valid
+                && source.timeline.position_ms > start
+            {
+                passed += 1;
+            }
+        }
+        assert_eq!(passed, 2);
+    }
+
+    #[test]
+    #[ignore = "Read the active NetEase session and its local timed lyrics"]
+    fn live_netease_sync() {
+        unsafe { RoInitialize(RO_INIT_MULTITHREADED).unwrap() };
+        let mut source = Smtc::new().unwrap();
+        source.poll();
+        assert_eq!(
+            source.chosen.as_ref().map(|chosen| chosen.player),
+            Some(Player::NetEase)
+        );
+        assert!(source.playing, "NetEase is paused");
+        let duration = netease::duration(&source.track).expect("match queue");
+        let document = netease::load(&source.track, duration).expect("cached lyrics");
+        println!(
+            "duration={duration} lines={} translations={}",
+            document.lines.len(),
+            document
+                .lines
+                .iter()
+                .filter(|line| !line.secondary_text.is_empty())
+                .count()
+        );
+        assert!(source.valid, "missing timeline");
+        let initial = source.timeline.position_ms;
+        for _ in 0..4 {
+            std::thread::sleep(Duration::from_millis(620));
+            source.poll();
+            println!("position={}", source.timeline.position_ms);
+            assert!(source.valid);
+        }
+        assert!(source.timeline.position_ms > initial);
+    }
 
     fn sample(pos: f64, updated_ft: i64, playing: bool, rate: f64, duration: f64) -> ClockSample {
         ClockSample {
@@ -655,6 +822,17 @@ mod tests {
     }
 
     #[test]
+    fn timeline_uses_relative_position_and_rejects_empty_sessions() {
+        let sample = Timeline::from_ticks(50_000_000, 850_000_000, 60_000_000, 9);
+        assert_eq!(sample.position_ms, 1000.);
+        assert_eq!(sample.duration_ms, 80000.);
+        assert!(!Timeline::from_ticks(0, 0, 0, 0).has_position());
+        assert!(!Timeline::from_ticks(0, 300_000_000, 0, 0).has_position());
+        assert!(Timeline::from_ticks(0, 300_000_000, 0, 9).has_position());
+        assert!(Timeline::from_ticks(0, 0, 100_000, 0).has_position());
+    }
+
+    #[test]
     fn clock_advances_while_playing_and_freezes_when_paused() {
         let base = 10_000_000_000i64;
         let mut clock = Clock::new();
@@ -664,6 +842,23 @@ mod tests {
         let paused = sample(3000.0, base + 2_000 * 10_000, false, 0.0, 200_000.0);
         clock.update(&paused, base + 2_000 * 10_000);
         assert!((clock.position_ms(base + 9_000 * 10_000) - 3000.0).abs() < 1.0);
+    }
+
+    #[test]
+    fn unchanged_timestamp_does_not_replay_elapsed_time_after_a_seek_or_pause() {
+        let base = 20_000_000_000;
+        let mut clock = Clock::new();
+        let mut snapshot = sample(500., base, true, 1., 200_000.);
+        clock.update(&snapshot, base);
+        snapshot.playing = false;
+        clock.update(&snapshot, base + 30_000_000);
+        assert_eq!(clock.position_ms(base + 80_000_000), 3500.);
+        snapshot.playing = true;
+        clock.update(&snapshot, base + 80_000_000);
+        assert_eq!(clock.position_ms(base + 90_000_000), 4500.);
+        snapshot.position_ms = 60_000.;
+        clock.update(&snapshot, base + 100_000_000);
+        assert_eq!(clock.position_ms(base + 110_000_000), 61_000.);
     }
 
     #[test]
@@ -758,5 +953,16 @@ mod tests {
             .expect("second line is holding");
         assert_eq!(second.hold_end_ms, 1400.0);
         assert!((second.visible_end_ms - 2350.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn motion_config_maps_linger_time_from_preferences() {
+        let config = motion_config(&Preferences {
+            shake_tenths: 15,
+            linger_quarters: 10,
+            ..Default::default()
+        });
+        assert_eq!(config.shake_frequency, 1.5);
+        assert_eq!(config.post_sing_linger_ms, 2500);
     }
 }

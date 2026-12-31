@@ -1,13 +1,13 @@
 use super::*;
 use crate::{
     integration::Startup,
-    lyrics::{Direction, Parameter},
+    lyrics::{Direction, Entrance, Parameter},
     panel::{Curve, Item},
     theme::Theme,
 };
 
 pub const W: i32 = 744;
-pub const H: i32 = 492;
+pub const H: i32 = 580;
 pub const LYRICS: usize = 4;
 pub const ABOUT: usize = 5;
 const SECTIONS: [(&str, &str); 6] = [
@@ -24,6 +24,7 @@ pub enum Action {
     RecordShortcut,
     ResetShortcut,
     ToggleLyrics,
+    LyricEntrance(Entrance),
     LyricSlider(Parameter),
     LyricColor(usize),
     LyricDirection(Direction),
@@ -52,6 +53,9 @@ pub const RAIL: Rect = Rect(324., 169., 300., 6.);
 pub const LEVEL: Action = Control(Brightness);
 const LYRIC_START: f32 = 346.;
 const LYRIC_WIDTH: f32 = 275.;
+const LYRIC_ROW_TOP: f32 = 260.;
+const LYRIC_ROW_STEP: f32 = 39.;
+const LYRIC_ROW_HEIGHT: f32 = 34.;
 pub fn lyric_value_at(param: Parameter, pointer: f32) -> i32 {
     let (min, max) = param.bounds();
     let fraction = ((pointer - LYRIC_START) / LYRIC_WIDTH).clamp(0., 1.);
@@ -100,27 +104,29 @@ impl View {
                     (ToggleLyrics, Rect(565., 16., 143., 42.)),
                     (RecordShortcut, Rect(338., 103., 248., 38.)),
                     (ResetShortcut, Rect(596., 103., 96., 38.)),
+                    (LyricEntrance(Entrance::Rise), Rect(222., 166., 237., 76.)),
+                    (LyricEntrance(Entrance::Meteor), Rect(471., 166., 237., 76.)),
                 ]);
                 for (index, param) in Parameter::ALL.into_iter().enumerate() {
                     v.push((
                         LyricSlider(param),
                         Rect(
                             LYRIC_START - 12.,
-                            173. + 46. * index as f32,
+                            LYRIC_ROW_TOP + LYRIC_ROW_STEP * index as f32,
                             LYRIC_WIDTH + 24.,
-                            36.,
+                            LYRIC_ROW_HEIGHT,
                         ),
                     ));
                 }
                 for (index, direction) in Direction::ALL.into_iter().enumerate() {
                     v.push((
                         LyricDirection(direction),
-                        Rect(338. + 88. * index as f32, 334., 86., 34.),
+                        Rect(338. + 88. * index as f32, 431., 86., 34.),
                     ));
                 }
                 v.extend([
-                    (LyricColor(0), Rect(240., 380., 146., 40.)),
-                    (LyricColor(1), Rect(544., 380., 146., 40.)),
+                    (LyricColor(0), Rect(240., 474., 146., 38.)),
+                    (LyricColor(1), Rect(544., 474., 146., 38.)),
                 ]);
             }
             ABOUT => v.extend([
@@ -140,7 +146,7 @@ impl View {
                 (Control(ProfileFolder), Rect(554., 376., 154., 44.)),
             ]),
         }
-        v.push((Control(SystemLink), Rect(14., 429., 162., 42.)));
+        v.push((Control(SystemLink), Rect(14., 517., 162., 42.)));
         v
     }
     pub fn hit(&self, p: &Panel, x: f32, y: f32) -> Option<Action> {
@@ -237,14 +243,14 @@ impl Canvas {
             LYRICS => {
                 self.surface(Rect(222., 90., 486., 64.), c);
                 self.label(Rect(242., 102., 94., 40.), "显示快捷键", &self.body, c.text);
-                self.surface(Rect(222., 166., 486., 142.), c);
-                for top in [214., 260.] {
+                self.surface(Rect(222., 254., 486., 158.), c);
+                for top in [294., 333., 372.] {
                     self.fill(Rect(242., top, 446., 1.), 0., c.divider);
                 }
-                self.surface(Rect(222., 320., 486., 115.), c);
-                self.label(Rect(242., 334., 94., 34.), "渐变方向", &self.body, c.text);
-                self.fill(Rect(336., 332., 356., 38.), 10., c.background);
-                let bar = Rect(398., 393., 134., 14.);
+                self.surface(Rect(222., 420., 486., 103.), c);
+                self.label(Rect(242., 431., 94., 34.), "渐变方向", &self.body, c.text);
+                self.fill(Rect(336., 429., 356., 38.), 10., c.background);
+                let bar = Rect(398., 486., 134., 14.);
                 if let Ok(brush) = gradient(
                     &self.target,
                     p.lyrics.gradient_colors(),
@@ -411,6 +417,35 @@ impl Canvas {
                         if on { c.on_accent } else { c.secondary },
                     );
                 }
+                LyricEntrance(entrance) => {
+                    let selected = p.lyrics.entrance == entrance;
+                    let (title, detail) = match entrance {
+                        Entrance::Rise => ("轻盈上浮", "从下方逐字浮现"),
+                        Entrance::Meteor => ("流星坠入", "沿随机轨迹下坠，带短拖尾"),
+                    };
+                    self.surface(r, c);
+                    if selected || hot {
+                        let tint =
+                            subpages::blend(c.card, c.accent, if selected { 0.09 } else { 0.04 });
+                        self.fill(r.inset(1.), 15., tint);
+                        self.outline(r.inset(0.5), 15., if selected { c.accent } else { c.edge });
+                    }
+                    let ink = if selected { c.accent } else { c.secondary };
+                    self.dot(r.0 + 24., y, 8., ink);
+                    self.dot(r.0 + 24., y, if selected { 3. } else { 6.5 }, c.card);
+                    self.label(
+                        Rect(r.0 + 44., y - 23., 180., 24.),
+                        title,
+                        &self.title,
+                        c.text,
+                    );
+                    self.label(
+                        Rect(r.0 + 44., y + 2., 184., 21.),
+                        detail,
+                        &self.subtitle,
+                        c.secondary,
+                    );
+                }
                 LyricSlider(param) => {
                     let value = param.value(&p.lyrics);
                     let (name, label) = match param {
@@ -424,6 +459,9 @@ impl Canvas {
                         ),
                         Parameter::Opacity => ("不透明度", format!("{value}%")),
                         Parameter::Size => ("歌词大小", format!("{value} px")),
+                        Parameter::Linger => {
+                            ("歌词停留时间", format!("{} 秒", f32::from(value) / 4.))
+                        }
                     };
                     self.label(Rect(242., r.1, 90., r.3), name, &self.body, c.text);
                     let (min, max) = param.bounds();
@@ -431,6 +469,17 @@ impl Canvas {
                     self.fill(Rect(LYRIC_START, y - 3., LYRIC_WIDTH, 6.), 3., c.track);
                     if width > 0. {
                         self.fill(Rect(LYRIC_START, y - 3., width, 6.), 3., c.accent);
+                    }
+                    if param == Parameter::Linger {
+                        for step in 0..=max - min {
+                            let offset = LYRIC_WIDTH * f32::from(step) / f32::from(max - min);
+                            let ink = if offset <= width {
+                                c.on_accent
+                            } else {
+                                c.secondary
+                            };
+                            self.dot(LYRIC_START + offset, y, 1.2, ink);
+                        }
                     }
                     self.thumb(LYRIC_START + width, y, c.accent, hot, c);
                     self.label(Rect(633., r.1, 55., r.3), &label, &self.value, c.text);
@@ -825,11 +874,11 @@ impl Canvas {
                 self.outline(r.inset(3.), 9., c.accent);
             }
         }
-        if let Some(msg) = p
+        let message = p
             .notice
-            .or_else(|| (v.tab == LYRICS).then_some(p.lyric_warning).flatten())
-        {
-            self.label(Rect(222., 439., 485., 30.), msg, &self.body, c.warning);
+            .or_else(|| (v.tab == LYRICS).then_some(p.lyric_warning).flatten());
+        if let Some(msg) = message {
+            self.label(Rect(222., 527., 485., 30.), msg, &self.body, c.warning);
         }
         unsafe { self.target.EndDraw(None, None) }
     }

@@ -1,8 +1,7 @@
 use super::*;
 use crate::lyrics::{Parameter, Preferences};
-use crate::render::preferences::{Action, H, LYRICS, View, W, lyric_value_at};
+use crate::render::preferences::{Action, H, LEVEL, LYRICS, View, W, level_at, lyric_value_at};
 use crate::shortcut::Shortcut;
-use crate::render::preferences::{LEVEL, level_at};
 const CLASS_NAME: PCWSTR = w!("SwiftPane.Settings.1");
 const STYLE: WINDOW_STYLE = WINDOW_STYLE(WS_CAPTION.0 | WS_SYSMENU.0 | WS_MINIMIZEBOX.0);
 pub(super) struct Settings {
@@ -231,7 +230,7 @@ pub(super) fn show_settings(host: HWND) -> Result<()> {
         GetMonitorInfoW(MonitorFromWindow(host, MONITOR_DEFAULTTONEAREST), &mut info).ok()?;
         let work = info.rcWork;
         let dpi = GetDpiForWindow(host).max(96);
-        let scale = (dpi as f32 / 96.)
+        let scale = (dpi as f32 / 96. * 1.16)
             .min((work.right - work.left - 32) as f32 / W as f32)
             .min((work.bottom - work.top - 90) as f32 / H as f32);
         let mut r = RECT {
@@ -419,7 +418,9 @@ pub(super) fn toggle_lyrics() {
 }
 
 fn choose_lyric_color(hwnd: HWND, index: usize) {
-    use windows::Win32::UI::Controls::Dialogs::{CC_FULLOPEN, CC_RGBINIT, CHOOSECOLORW, ChooseColorW};
+    use windows::Win32::UI::Controls::Dialogs::{
+        CC_FULLOPEN, CC_RGBINIT, CHOOSECOLORW, ChooseColorW,
+    };
     let swap = |rgb: u32| rgb.swap_bytes() >> 8;
     let colors = app(|state| state.panel.lyrics.colors);
     let mut custom = [COLORREF(0xFFFFFF); 16];
@@ -549,6 +550,13 @@ fn invoke(hwnd: HWND, action: Action) {
         }
         Action::ToggleLyrics => toggle_lyrics(),
         Action::LyricColor(index) => choose_lyric_color(hwnd, index),
+        Action::LyricEntrance(entrance) => app(|state| {
+            let mut prefs = state.panel.lyrics;
+            if prefs.entrance != entrance {
+                prefs.entrance = entrance;
+                state.apply_lyrics(prefs, true);
+            }
+        }),
         Action::LyricDirection(direction) => app(|state| {
             let mut prefs = state.panel.lyrics;
             prefs.direction = direction;
@@ -786,7 +794,10 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                             v.wheel %= 120;
                             ticks
                         });
-                        let step = if matches!(action, Action::LyricSlider(Parameter::Shake)) {
+                        let step = if matches!(
+                            action,
+                            Action::LyricSlider(Parameter::Shake | Parameter::Linger)
+                        ) {
                             1
                         } else {
                             2
@@ -943,7 +954,8 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 _ => {}
             },
             WM_DESTROY => {
-                if let Some(host) = app(|a| a.settings.take().map(|s| s.host)) {
+                if let Some(host) = app(|state| state.settings.take().map(|settings| settings.host))
+                {
                     if !IsWindowVisible(host).as_bool() {
                         SetTimer(Some(host), IDLE_RELEASE, 500, None);
                     }

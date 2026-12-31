@@ -1,6 +1,6 @@
 [package]
 name = "swiftpane"
-version = "0.5.0"
+version = "0.6.0"
 edition = "2024"
 description = "A resident quick settings panel for Windows 11"
 
@@ -9,6 +9,7 @@ windows-numerics = "0.3"
 windows-collections = "0.3"
 windows = { version = "0.62.2", features = [
     "Foundation",
+    "Data_Json",
     "Devices_Radios",
     "Devices_Enumeration",
     "Devices_Bluetooth",
@@ -26,6 +27,7 @@ windows = { version = "0.62.2", features = [
     "Win32_Devices_Bluetooth",
     "Win32_Devices_FunctionDiscovery",
     "Win32_Foundation",
+    "Win32_Globalization",
     "Win32_Graphics_Direct2D_Common",
     "Win32_Graphics_DirectWrite",
     "Win32_Graphics_Dwm",

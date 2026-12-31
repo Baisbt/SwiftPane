@@ -1,4 +1,4 @@
-//! Offline lyric sources: Soda Music's local KRC cache, a small own cache, and a local .lrc folder.
+//! Local KRC cache shared across players, with Soda Music as the original source.
 
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
@@ -24,11 +24,15 @@ pub fn load(title: &str, artist: &str, soda_app: bool) -> Option<LyricDocument> 
             }
         }
     }
-    load_local_lrc(title, artist)
+    None
 }
 
 fn local_root() -> Option<PathBuf> {
-    Some(PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("SwiftPane").join("lyrics"))
+    Some(
+        PathBuf::from(std::env::var_os("LOCALAPPDATA")?)
+            .join("SwiftPane")
+            .join("lyrics"),
+    )
 }
 
 fn cache_key(title: &str, artist: &str) -> String {
@@ -66,55 +70,6 @@ fn save_own_cache(title: &str, artist: &str, krc: &str, trans: Option<&str>) {
     }
 }
 
-fn load_local_lrc(title: &str, artist: &str) -> Option<LyricDocument> {
-    let root = local_root()?;
-    let wanted = [
-        format!("{title}.lrc"),
-        format!("{artist} - {title}.lrc"),
-        format!("{artist}-{title}.lrc"),
-        format!("{title} - {artist}.lrc"),
-        format!("{artist} - {title}.LRC"),
-    ]
-    .map(|s| s.to_lowercase());
-    for entry in fs::read_dir(&root).ok()?.flatten() {
-        let name = entry.file_name().to_string_lossy().to_lowercase();
-        if !name.ends_with(".lrc") || !wanted.iter().any(|w| w == &name) {
-            continue;
-        }
-        let Ok(bytes) = fs::read(entry.path()) else { continue };
-        let text = decode_text(&bytes);
-        let doc = engine::parse_lrc(&text);
-        if !doc.lines.is_empty() {
-            return Some(doc);
-        }
-    }
-    None
-}
-
-fn decode_text(bytes: &[u8]) -> String {
-    if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
-        return String::from_utf8_lossy(&bytes[3..]).into_owned();
-    }
-    if bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE {
-        let units: Vec<u16> = bytes[2..]
-            .chunks_exact(2)
-            .map(|c| u16::from_le_bytes([c[0], c[1]]))
-            .collect();
-        return String::from_utf16_lossy(&units);
-    }
-    if bytes.len() >= 2 && bytes[0] == 0xFE && bytes[1] == 0xFF {
-        let units: Vec<u16> = bytes[2..]
-            .chunks_exact(2)
-            .map(|c| u16::from_be_bytes([c[0], c[1]]))
-            .collect();
-        return String::from_utf16_lossy(&units);
-    }
-    match std::str::from_utf8(bytes) {
-        Ok(s) => s.to_owned(),
-        Err(_) => String::from_utf8_lossy(bytes).into_owned(),
-    }
-}
-
 fn find_sub(hay: &[u8], needle: &[u8]) -> Option<usize> {
     if needle.is_empty() || hay.len() < needle.len() {
         return None;
@@ -122,7 +77,10 @@ fn find_sub(hay: &[u8], needle: &[u8]) -> Option<usize> {
     let first = needle[0];
     let mut i = 0;
     while i + needle.len() <= hay.len() {
-        match hay[i..hay.len() - needle.len() + 1].iter().position(|&b| b == first) {
+        match hay[i..hay.len() - needle.len() + 1]
+            .iter()
+            .position(|&b| b == first)
+        {
             Some(rel) => {
                 let at = i + rel;
                 if &hay[at..at + needle.len()] == needle {
@@ -216,9 +174,7 @@ fn extract_near(
         return None;
     }
     let win = read_window(file, total, win_start, win_len)?;
-    if !artist_tokens.is_empty()
-        && !artist_tokens.iter().any(|t| find_sub(&win, t).is_some())
-    {
+    if !artist_tokens.is_empty() && !artist_tokens.iter().any(|t| find_sub(&win, t).is_some()) {
         return None;
     }
     if find_sub(&win, b"hide_request_lyrics").is_none()
@@ -257,9 +213,7 @@ fn extract_near(
                                 || artist_tokens
                                     .iter()
                                     .any(|t| find_sub(&win[lo..hi], t).is_some());
-                            if artist_ok
-                                && best.as_ref().map_or(true, |(d, _, _)| dist < *d)
-                            {
+                            if artist_ok && best.as_ref().map_or(true, |(d, _, _)| dist < *d) {
                                 let translation = extract_translation(&win, block_end);
                                 best = Some((dist, krc.to_string(), translation));
                             }
@@ -340,8 +294,7 @@ fn extract_translation(win: &[u8], after: usize) -> Option<String> {
                     p + 3,
                 ),
                 0xDB if p + 5 <= win.len() => (
-                    u32::from_be_bytes([win[p + 1], win[p + 2], win[p + 3], win[p + 4]])
-                        as usize,
+                    u32::from_be_bytes([win[p + 1], win[p + 2], win[p + 3], win[p + 4]]) as usize,
                     p + 5,
                 ),
                 b if (0xA0..=0xBF).contains(&b) => (usize::from(b - 0xA0), p + 1),
@@ -374,15 +327,6 @@ mod tests {
     }
 
     #[test]
-    fn decodes_utf16le_bom() {
-        let mut bytes = vec![0xFF, 0xFE];
-        for u in "你好".encode_utf16() {
-            bytes.extend_from_slice(&u.to_le_bytes());
-        }
-        assert_eq!(decode_text(&bytes), "你好");
-    }
-
-    #[test]
     fn parses_krc_header_with_msgpack_str16_prefix() {
         let mut buf = vec![0xDA, 0x00, 0x40];
         buf.extend_from_slice(b"[600,1990]<0,310,0>I ");
@@ -396,7 +340,11 @@ mod tests {
     #[ignore]
     fn manual_real_soda_cache() {
         let doc = load("Glitter & Gold", "Barns Courtney", true).expect("soda lyrics");
-        println!("lines={} first={:?}", doc.lines.len(), doc.lines[0].primary_text);
+        println!(
+            "lines={} first={:?}",
+            doc.lines.len(),
+            doc.lines[0].primary_text
+        );
         println!("second={:?}", doc.lines[0].secondary_text);
         assert!(doc.lines.len() > 10);
         assert_eq!(doc.lines[0].primary_text, "I am flesh and I am bone");
@@ -413,7 +361,10 @@ mod tests {
             println!("no lyrics for {title:?} / {artist:?}");
             return;
         };
-        println!("title={title:?} artist={artist:?} lines={}", doc.lines.len());
+        println!(
+            "title={title:?} artist={artist:?} lines={}",
+            doc.lines.len()
+        );
         for line in &doc.lines {
             println!(
                 "{:>7.0}-{:>7.0}  {} | {}",
