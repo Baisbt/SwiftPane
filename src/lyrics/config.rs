@@ -130,7 +130,28 @@ impl Parameter {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FrameRate {
+    Low,
+    Standard,
+    High,
+    Vsync,
+}
+
+impl FrameRate {
+    pub const ALL: [Self; 4] = [Self::Low, Self::Standard, Self::High, Self::Vsync];
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Low => "30",
+            Self::Standard => "60",
+            Self::High => "120",
+            Self::Vsync => "vsync",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Preferences {
+    pub frame_rate: FrameRate,
     pub visible: bool,
     pub shortcut: Shortcut,
     pub shake_tenths: u8,
@@ -149,6 +170,7 @@ impl Default for Preferences {
     fn default() -> Self {
         Self {
             visible: true,
+            frame_rate: FrameRate::Standard,
             shortcut: Shortcut::lyrics(),
             shake_tenths: 10,
             linger_quarters: 4,
@@ -192,6 +214,12 @@ impl Preferences {
             };
             let value = raw.trim();
             match name.trim() {
+                "fps" => {
+                    if let Some(rate) = FrameRate::ALL.into_iter().find(|rate| rate.key() == value)
+                    {
+                        prefs.frame_rate = rate;
+                    }
+                }
                 "movement" => prefs.movement = Movement::parse(value),
                 "exit" => {
                     prefs.exit = match value {
@@ -253,7 +281,8 @@ impl Preferences {
 
     fn encode(self) -> String {
         format!(
-            "entrance={}\nmovement={}\nexit={}\nvisible={}\nshortcut={}\nshake_tenths={}\nlinger_quarters={}\ntiming_halves={}\nopacity={}\nsize={}\nstart={:06X}\nend={:06X}\ndirection={}\n",
+            "fps={}\nentrance={}\nmovement={}\nexit={}\nvisible={}\nshortcut={}\nshake_tenths={}\nlinger_quarters={}\ntiming_halves={}\nopacity={}\nsize={}\nstart={:06X}\nend={:06X}\ndirection={}\n",
+            self.frame_rate.key(),
             match self.entrance {
                 Entrance::Rise => "rise",
                 Entrance::Meteor => "meteor",
@@ -297,8 +326,20 @@ mod tests {
 
     #[test]
     fn custom_settings_round_trip() {
+        assert_eq!(
+            Preferences::parse("fps=invalid").frame_rate,
+            FrameRate::Standard
+        );
+        for frame_rate in FrameRate::ALL {
+            let saved = Preferences {
+                frame_rate,
+                ..Default::default()
+            };
+            assert_eq!(Preferences::parse(&saved.encode()), saved);
+        }
         let prefs = Preferences {
             visible: false,
+            frame_rate: FrameRate::Vsync,
             shortcut: Shortcut::parse("6 75").unwrap(),
             shake_tenths: 0,
             linger_quarters: 9,

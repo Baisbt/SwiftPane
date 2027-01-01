@@ -89,6 +89,11 @@ pub struct Canvas {
     center: IDWriteTextFormat,
     center_title: IDWriteTextFormat,
     small_right: IDWriteTextFormat,
+    setting_heading: IDWriteTextFormat,
+    setting_body: IDWriteTextFormat,
+    setting_small: IDWriteTextFormat,
+    setting_icon: IDWriteTextFormat,
+    lyric_sample: IDWriteTextFormat,
 }
 
 impl Canvas {
@@ -143,6 +148,11 @@ impl Canvas {
                 center: font(ui, 12., normal, center)?,
                 center_title: font(ui, 14., bold, center)?,
                 small_right: font(ui, 12., normal, DWRITE_TEXT_ALIGNMENT_TRAILING)?,
+                setting_heading: font(ui, 30., DWRITE_FONT_WEIGHT_BOLD, left)?,
+                setting_body: font(ui, 16., DWRITE_FONT_WEIGHT_MEDIUM, left)?,
+                setting_small: font(ui, 13., normal, left)?,
+                setting_icon: font(icons, 22., normal, center)?,
+                lyric_sample: font(ui, 30., DWRITE_FONT_WEIGHT_BOLD, center)?,
             })
         }
     }
@@ -189,8 +199,21 @@ impl Canvas {
     fn label(&self, r: Rect, s: &str, fmt: &IDWriteTextFormat, c: u32) {
         unsafe {
             self.brush.SetColor(&color(c));
+            let mut local = [0u16; 128];
+            let owned;
+            let units = if s.len() <= local.len() {
+                let mut count = 0;
+                for unit in s.encode_utf16() {
+                    local[count] = unit;
+                    count += 1;
+                }
+                &local[..count]
+            } else {
+                owned = s.encode_utf16().collect::<Vec<_>>();
+                &owned[..]
+            };
             self.target.DrawText(
-                &s.encode_utf16().collect::<Vec<_>>(),
+                units,
                 fmt,
                 &r.native(),
                 &self.brush,

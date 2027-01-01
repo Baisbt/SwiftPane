@@ -5,26 +5,157 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::PathBuf;
 
 use super::engine::{self, LyricDocument};
+use windows::{Data::Json::JsonObject, core::HSTRING};
 
+const LINK_RADIUS: usize = 24 * 1024;
+
+struct SodaEntry {
+    lyrics: Option<(String, Option<String>)>,
+    track_id: Option<u64>,
+}
+
+pub(super) struct Lookup {
+    pub document: Option<LyricDocument>,
+    pub track_id: Option<u64>,
+}
+
+#[cfg(test)]
 pub fn load(title: &str, artist: &str, soda_app: bool) -> Option<LyricDocument> {
+    let found = local(title, artist, soda_app);
+    found.document.or_else(|| {
+        found
+            .track_id
+            .and_then(|track_id| online(track_id, title, artist))
+    })
+}
+
+pub(super) fn local(title: &str, artist: &str, soda_app: bool) -> Lookup {
     let title = title.trim();
     let artist = artist.trim();
     if title.is_empty() {
-        return None;
+        return Lookup {
+            document: None,
+            track_id: None,
+        };
     }
     if let Some(doc) = load_own_cache(title, artist) {
-        return Some(doc);
+        return Lookup {
+            document: Some(doc),
+            track_id: None,
+        };
     }
+    let mut track_id = None;
     if soda_app {
-        if let Some((krc, trans)) = scan_soda_entries(title, artist) {
-            let doc = engine::parse_krc(&krc, trans.as_deref());
-            if !doc.lines.is_empty() {
+        if let Some(entry) = scan_soda_entries(title, artist) {
+            track_id = entry.track_id;
+            if let Some((krc, trans)) = entry.lyrics
+                && let Some(doc) = parse_document(&krc, trans.as_deref())
+            {
                 save_own_cache(title, artist, &krc, trans.as_deref());
-                return Some(doc);
+                return Lookup {
+                    document: Some(doc),
+                    track_id,
+                };
             }
         }
     }
-    None
+    Lookup {
+        document: None,
+        track_id,
+    }
+}
+
+fn parse_document(content: &str, translation: Option<&str>) -> Option<LyricDocument> {
+    let mut document = engine::parse_krc(content, translation);
+    if document.lines.is_empty() {
+        document = engine::parse_lrc(content);
+        if let Some(translation) = translation {
+            engine::add_translation(&mut document, translation);
+        }
+    }
+    (!document.lines.is_empty()).then_some(document)
+}
+
+fn normalize(value: &str) -> String {
+    value
+        .chars()
+        .filter(|ch| !ch.is_whitespace())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+fn matches_track(track: &JsonObject, title: &str, artist: &str) -> bool {
+    let Ok(name) = track.GetNamedString(&"name".into()) else {
+        return false;
+    };
+    if normalize(&name.to_string()) != normalize(title) {
+        return false;
+    }
+    let Ok(artists) = track.GetNamedArray(&"artists".into()) else {
+        return false;
+    };
+    let expected = normalize(artist);
+    if expected.is_empty() {
+        return true;
+    }
+    (0..artists.Size().unwrap_or(0).min(8)).any(|index| {
+        artists
+            .GetObjectAt(index)
+            .ok()
+            .and_then(|item| item.GetNamedString(&"name".into()).ok())
+            .is_some_and(|name| {
+                let actual = normalize(&name.to_string());
+                expected
+                    .split(|ch: char| matches!(ch, ',' | '，' | '/' | '&' | '＆' | '、' | ';'))
+                    .filter(|part| !part.is_empty())
+                    .any(|part| part == actual)
+            })
+    })
+}
+
+fn translation(lyric: &JsonObject) -> Option<String> {
+    let values = lyric.GetNamedObject(&"translations".into()).ok()?;
+    if let Ok(text) = values.GetNamedString(&"cn".into()) {
+        let text = text.to_string();
+        if !text.trim().is_empty() {
+            return Some(text);
+        }
+    }
+    values.First().ok()?.into_iter().find_map(|pair| {
+        let text = pair.Value().ok()?.GetString().ok()?.to_string();
+        (!text.trim().is_empty()).then_some(text)
+    })
+}
+
+fn parse_response(body: &str, title: &str, artist: &str) -> Option<(String, Option<String>)> {
+    let root = JsonObject::Parse(&HSTRING::from(body)).ok()?;
+    let track = root.GetNamedObject(&"track".into()).ok()?;
+    if !matches_track(&track, title, artist) {
+        return None;
+    }
+    let lyric = root.GetNamedObject(&"lyric".into()).ok()?;
+    let content = lyric.GetNamedString(&"content".into()).ok()?.to_string();
+    if content.trim().is_empty() {
+        return None;
+    }
+    Some((content, translation(&lyric)))
+}
+
+fn fetch_online(track_id: u64, title: &str, artist: &str) -> Option<(String, Option<String>)> {
+    let path = format!(
+        "/luna/h5/track_v2?aid=386088&device_platform=web&channel=pc_web&track_id={track_id}&media_type=track"
+    );
+    let body = crate::update::get_json("api.qishui.com", &path, "https://www.douyin.com/")?;
+    parse_response(&body, title, artist)
+}
+
+pub(super) fn online(track_id: u64, title: &str, artist: &str) -> Option<LyricDocument> {
+    let title = title.trim();
+    let artist = artist.trim();
+    let (krc, trans) = fetch_online(track_id, title, artist)?;
+    let doc = parse_document(&krc, trans.as_deref())?;
+    save_own_cache(title, artist, &krc, trans.as_deref());
+    Some(doc)
 }
 
 fn local_root() -> Option<PathBuf> {
@@ -103,7 +234,7 @@ fn read_window(file: &mut File, total: u64, offset: u64, len: usize) -> Option<V
     Some(buf)
 }
 
-fn scan_soda_entries(title: &str, artist: &str) -> Option<(String, Option<String>)> {
+fn scan_soda_entries(title: &str, artist: &str) -> Option<SodaEntry> {
     let appdata = std::env::var_os("APPDATA")?;
     let path = PathBuf::from(appdata)
         .join("SodaMusic")
@@ -166,7 +297,7 @@ fn extract_near(
     title_offset: u64,
     title_len: usize,
     artist_tokens: &[Vec<u8>],
-) -> Option<(String, Option<String>)> {
+) -> Option<SodaEntry> {
     let win_start = title_offset.saturating_sub(160 * 1024);
     let win_end = (title_offset + title_len as u64 + 200 * 1024).min(total);
     let win_len = (win_end - win_start) as usize;
@@ -184,10 +315,10 @@ fn extract_near(
     }
 
     let title_rel = (title_offset - win_start) as usize;
+    let track_id = track_id_near(&win, title_rel, artist_tokens);
     let mut best: Option<(usize, String, Option<String>)> = None;
     // A cache record owns its title, artist and KRC block within a few KB; neighbouring
     // records sit ~50KB apart, so only link a KRC to metadata inside the same record.
-    const LINK_RADIUS: usize = 24 * 1024;
     let mut i = 0usize;
     while i + 12 < win.len() {
         if win[i] != b'[' {
@@ -224,7 +355,55 @@ fn extract_near(
         }
         i += 1;
     }
-    best.map(|(_, krc, trans)| (krc, trans))
+    let lyrics = best.map(|(_, krc, trans)| (krc, trans));
+    (lyrics.is_some() || track_id.is_some()).then_some(SodaEntry { lyrics, track_id })
+}
+
+fn track_id_near(window: &[u8], title_at: usize, artist_tokens: &[Vec<u8>]) -> Option<u64> {
+    let needle = b"track-";
+    let mut best: Option<(usize, u64)> = None;
+    let mut cursor = 0usize;
+    while let Some(relative) = find_sub(&window[cursor..], needle) {
+        let at = cursor + relative;
+        let mut end = at + needle.len();
+        while end < window.len() && window[end].is_ascii_digit() {
+            end += 1;
+        }
+        let digits = &window[at + needle.len()..end];
+        cursor = end.max(at + needle.len());
+        if !(10..=20).contains(&digits.len()) {
+            continue;
+        }
+        let Ok(text) = std::str::from_utf8(digits) else {
+            continue;
+        };
+        let Ok(id) = text.parse::<u64>() else {
+            continue;
+        };
+        let start = at.saturating_sub(LINK_RADIUS);
+        let finish = (end + LINK_RADIUS).min(window.len());
+        if !(start..finish).contains(&title_at) {
+            continue;
+        }
+        let local = &window[start..finish];
+        if !artist_tokens.is_empty()
+            && !artist_tokens
+                .iter()
+                .any(|token| find_sub(local, token).is_some())
+        {
+            continue;
+        }
+        if find_sub(local, b"hide_request_lyrics").is_none()
+            && find_sub(local, b"lyric_contributor").is_none()
+        {
+            continue;
+        }
+        let distance = at.abs_diff(title_at);
+        if best.is_none_or(|(previous, _)| distance < previous) {
+            best = Some((distance, id));
+        }
+    }
+    best.map(|(_, id)| id)
 }
 
 /// Checks for a KRC line header `[start,dur]<off,dur,...>` and the msgpack string prefix before it.
@@ -334,6 +513,44 @@ mod tests {
         let (len, start) = krc_header(&buf, 3).unwrap();
         assert_eq!(len, 0x40);
         assert_eq!(start, 3);
+    }
+
+    #[test]
+    fn track_id_requires_title_artist_and_lyric_marker() {
+        let mut buf = b"track-7715059486511581192".to_vec();
+        buf.extend_from_slice(&[b'.'; 200]);
+        let title_at = buf.len() + 80;
+        buf.extend_from_slice(b"Breathless");
+        buf.extend_from_slice(&[b'.'; 80]);
+        buf.extend_from_slice("苏顶天".as_bytes());
+        buf.extend_from_slice(&[b'.'; 200]);
+        buf.extend_from_slice(b"hide_request_lyrics");
+        let artists = vec!["苏顶天".as_bytes().to_vec()];
+        assert_eq!(
+            track_id_near(&buf, title_at, &artists),
+            Some(7_715_059_486_511_581_192)
+        );
+        let marker = buf.len() - b"hide_request_lyrics".len();
+        buf.truncate(marker);
+        assert_eq!(track_id_near(&buf, title_at, &artists), None);
+    }
+
+    #[test]
+    fn online_response_parses_krc_and_translation_for_the_matching_track() {
+        let body = r#"{
+            "track":{"name":"Glitter & Gold","artists":[{"name":"Barns Courtney"}]},
+            "lyric":{
+                "content":"[600,1990]<0,310,0>I <310,410,0>am <720,1270,0>flesh\n[2800,1000]<0,400,0>Rise",
+                "translations":{"cn":"[00:00.60]我是血肉\n[00:02.80]站起"}
+            }
+        }"#;
+        let (content, translation) =
+            parse_response(body, "Glitter & Gold", "Barns Courtney").unwrap();
+        let document = parse_document(&content, translation.as_deref()).unwrap();
+        assert_eq!(document.lines.len(), 2);
+        assert_eq!(document.lines[0].primary_text, "I am flesh");
+        assert_eq!(document.lines[0].secondary_text, "我是血肉");
+        assert!(parse_response(body, "Glitter & Gold", "Another Artist").is_none());
     }
 
     #[test]

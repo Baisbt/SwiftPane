@@ -292,7 +292,7 @@ fn preview() {
             ] {
                 p.navigate(page);
                 p.update = if suffix == "-badge" {
-                    crate::update::Status::New("0.7.1".into())
+                    crate::update::Status::New("0.8.1".into())
                 } else {
                     Default::default()
                 };
@@ -343,21 +343,41 @@ fn preview() {
 fn settings_hit_areas() {
     use render::preferences::*;
     let p = sample_panel();
-    for tab in 0..=ABOUT + 1 {
+    for tab in GENERAL..=ABOUT {
         let view = View {
-            effects: tab > ABOUT,
-            tab: if tab > ABOUT { LYRICS } else { tab },
+            tab,
             ..Default::default()
         };
         let controls = view.layout();
+        for required in [
+            Action::Close,
+            Action::Minimize,
+            Action::Tab(GENERAL),
+            Action::Tab(DEVICES),
+            Action::Tab(LYRICS),
+            Action::Tab(ABOUT),
+        ] {
+            assert_eq!(
+                controls.iter().filter(|item| item.0 == required).count(),
+                1,
+                "{required:?} on page {tab}"
+            );
+        }
         for (i, (action, panel::Rect(x, y, w, h))) in controls.iter().copied().enumerate() {
             assert!(x >= 0. && y >= 0. && x + w <= W as f32 && y + h <= H as f32);
-            assert_eq!(
-                view.hit(&p, x + w / 2., y + h / 2.),
-                action.enabled(&p).then_some(action)
-            );
-            for (_, panel::Rect(a, b, c, d)) in &controls[..i] {
-                assert!(x + w <= *a || y + h <= *b || a + c <= x || b + d <= y);
+            for scale in [0.8, 1., 1.25, 1.5, 2.] {
+                let point = |coordinate: f32| (coordinate * scale).round() / scale;
+                assert_eq!(
+                    view.hit(&p, point(x + w / 2.), point(y + h / 2.)),
+                    action.enabled(&p).then_some(action),
+                    "{action:?} on page {tab} at {scale}x"
+                );
+            }
+            for (other, panel::Rect(a, b, c, d)) in &controls[..i] {
+                assert!(
+                    x + w <= *a || y + h <= *b || a + c <= x || b + d <= y,
+                    "{action:?} overlaps {other:?} on page {tab}"
+                );
             }
         }
     }
@@ -367,8 +387,16 @@ fn settings_hit_areas() {
 #[ignore = "Render standalone settings with example data"]
 fn settings_preview() {
     use render::preferences::*;
-    const PREVIEW_SCALE: f32 = 0.9;
+    const PREVIEW_SCALE: f32 = 1.;
     let mut p = sample_panel();
+    p.mixer_default = true;
+    p.takeover = [false, true, true];
+    p.follow_system = false;
+    p.curve = panel::Curve::Perceptual;
+    p.lyrics.entrance = lyrics::Entrance::Particles;
+    p.lyrics.exit = lyrics::Exit::Particles;
+    p.lyrics.movement = lyrics::Movement::Still;
+    p.lyrics.colors = [0xFFFFFF, 0x86BFFF];
     p.startup = Some(crate::integration::Startup::Off);
     p.display_instance = Some(r"DISPLAY\BOE0B70\sample".into());
     p.state.brightness_source = p.display_instance.clone();
@@ -406,38 +434,30 @@ fn settings_preview() {
         for (name, theme) in [("dark", theme::Theme::Dark), ("light", theme::Theme::Light)] {
             p.theme = theme;
             for (tab, section) in [
-                "settings",
-                "curves",
-                "displays",
-                "lyrics",
-                "shortcuts",
-                "about",
-                "badge-about",
-                "effects",
-                "effects-open",
-            ]
-            .iter()
-            .enumerate()
-            {
-                p.auto_check = *section == "badge-about";
-                p.update = if p.auto_check {
-                    crate::update::Status::New("0.7.1".into())
+                (GENERAL, "settings"),
+                (DEVICES, "devices"),
+                (LYRICS, "lyrics"),
+                (ABOUT, "about"),
+                (ABOUT, "badge-about"),
+                (LYRICS, "effects-open"),
+                (LYRICS, "gradient-open"),
+            ] {
+                p.auto_check = true;
+                p.update = if section == "badge-about" {
+                    crate::update::Status::New("0.8.1".into())
                 } else {
                     Default::default()
                 };
-                let effects = *section == "effects";
-                let open = *section == "effects-open";
-                let effects_page = effects || open;
-                let tab = if effects_page { LYRICS } else { tab.min(ABOUT) };
-                p.lyrics.entrance = if name == "dark" {
-                    crate::lyrics::Entrance::Meteor
-                } else {
-                    crate::lyrics::Entrance::Rise
+                let dropdown = match section {
+                    "effects-open" => Some(0),
+                    "gradient-open" => Some(3),
+                    _ => None,
                 };
-                let selected_effect = Effect::ROWS[0]
-                    .iter()
-                    .position(|effect| effect.selected(&p.lyrics))
-                    .unwrap_or(0);
+                let dropdown_index = dropdown.and_then(|row: usize| {
+                    Effect::ROWS[row]
+                        .iter()
+                        .position(|effect| effect.selected(&p.lyrics))
+                });
                 canvas
                     .preferences(
                         dc,
@@ -446,9 +466,8 @@ fn settings_preview() {
                         &p,
                         &View {
                             tab,
-                            effects: effects_page,
-                            dropdown: open.then_some(0),
-                            dropdown_index: open.then_some(selected_effect),
+                            dropdown,
+                            dropdown_index,
                             ..Default::default()
                         },
                     )
@@ -496,75 +515,35 @@ fn lyric_controls_track_their_displayed_values() {
         let (min, max) = param.bounds();
         assert_eq!(lyric_value_at(param, 0.), i32::from(min));
         assert_eq!(lyric_value_at(param, W as f32), i32::from(max));
-        assert_eq!(lyric_value_at(param, 483.5), i32::from((min + max) / 2));
-    }
-    assert_eq!(view.hit(&panel, 580., 110.), Some(Action::LyricPage(true)));
-    assert_eq!(
-        view.hit(&panel, 621., 278.),
-        Some(Action::LyricSlider(Parameter::Size))
-    );
-    for step in 0..=8 {
-        let pointer = 346. + step as f32 * 275. / 8.;
-        assert_eq!(
-            view.hit(&panel, pointer, 328.),
-            Some(Action::LyricSlider(Parameter::Linger))
-        );
-        assert_eq!(lyric_value_at(Parameter::Linger, pointer), step + 4);
-        assert_eq!(
-            view.hit(&panel, pointer, 378.),
-            Some(Action::LyricSlider(Parameter::Timing))
-        );
-        assert_eq!(lyric_value_at(Parameter::Timing, pointer), step);
-    }
-    assert_eq!(view.hit(&panel, 601., 493.), Some(Action::LyricColor(1)));
-    panel.lyrics.direction = Direction::Solid;
-    assert_eq!(view.hit(&panel, 601., 493.), None);
-    assert_eq!(view.hit(&panel, 275., 493.), Some(Action::LyricColor(0)));
-}
-
-#[test]
-fn lyric_pages_expose_only_their_own_controls() {
-    use render::preferences::*;
-    let mut view = View {
-        tab: LYRICS,
-        ..Default::default()
-    };
-    let actions = |view: &View| {
-        view.layout()
+        let action = Action::LyricSlider(param);
+        let rect = view
+            .layout()
             .into_iter()
-            .map(|(action, _)| action)
-            .collect::<Vec<_>>()
-    };
-    assert!(
-        !actions(&view)
-            .iter()
-            .any(|action| matches!(action, Action::RecordShortcut(_) | Action::LyricEffect(_)))
-    );
-    view.effects = true;
-    let effects = actions(&view);
-    assert_eq!(
-        effects
-            .iter()
-            .filter(|action| matches!(action, Action::LyricEffect(_)))
-            .count(),
-        3
-    );
-    assert!(effects.contains(&Action::PreviewLyrics));
-    assert!(
-        !effects
-            .iter()
-            .any(|action| matches!(action, Action::LyricSlider(_) | Action::LyricColor(_)))
-    );
-    view.tab = SHORTCUTS;
-    let shortcuts = actions(&view);
-    for target in [Binding::Mixer, Binding::Lyrics] {
-        assert!(shortcuts.contains(&Action::RecordShortcut(target)));
-        assert!(shortcuts.contains(&Action::ResetShortcut(target)));
+            .find(|item| item.0 == action)
+            .unwrap()
+            .1;
+        let track = rect.inset(12.);
+        let center = track.0 + track.2 / 2.;
+        assert_eq!(lyric_value_at(param, center), i32::from((min + max) / 2));
+        for step in 0..=max - min {
+            let pointer = track.0 + f32::from(step) * track.2 / f32::from(max - min);
+            assert_eq!(view.hit(&panel, pointer, rect.center_y()), Some(action));
+            assert_eq!(lyric_value_at(param, pointer), i32::from(step + min));
+        }
+    }
+    for (action, rect) in view.layout() {
+        if let Action::LyricColor(index) = action {
+            let hit = |panel: &panel::Panel| view.hit(panel, rect.0 + rect.2 / 2., rect.center_y());
+            panel.lyrics.direction = Direction::Horizontal;
+            assert_eq!(hit(&panel), Some(action));
+            panel.lyrics.direction = Direction::Solid;
+            assert_eq!(hit(&panel), (index == 0).then_some(action));
+        }
     }
 }
 
 #[test]
-fn general_owns_taskbar_and_win_a_while_shortcuts_only_manage_keys() {
+fn settings_pages_group_related_controls() {
     use render::preferences::*;
     let actions = |tab| {
         View {
@@ -576,19 +555,96 @@ fn general_owns_taskbar_and_win_a_while_shortcuts_only_manage_keys() {
         .map(|(action, _)| action)
         .collect::<Vec<_>>()
     };
-    let general = actions(0);
-    for row in [1, 2, 3, 5] {
+    let general = actions(GENERAL);
+    for row in [2, 3, 4] {
         assert!(general.contains(&Action::Control(panel::Item::OptionRow(row))));
     }
-    assert!(!general.contains(&Action::Control(panel::Item::OptionRow(4))));
-    let shortcuts = actions(SHORTCUTS);
-    assert!(shortcuts.contains(&Action::Control(panel::Item::OptionRow(4))));
-    for row in [1, 2, 3, 5] {
-        assert!(!shortcuts.contains(&Action::Control(panel::Item::OptionRow(row))));
+    for mixer in [false, true] {
+        assert!(general.contains(&Action::TrayLeft(mixer)));
     }
     for target in [Binding::Mixer, Binding::Lyrics] {
-        assert!(shortcuts.contains(&Action::RecordShortcut(target)));
-        assert!(shortcuts.contains(&Action::ResetShortcut(target)));
+        assert!(general.contains(&Action::RecordShortcut(target)));
+        assert!(general.contains(&Action::ResetShortcut(target)));
+    }
+    let devices = actions(DEVICES);
+    assert!(devices.contains(&LEVEL));
+    for item in [
+        panel::Item::ProfileReload,
+        panel::Item::ProfilePrev,
+        panel::Item::ProfileNext,
+        panel::Item::ProfileEdit,
+        panel::Item::ProfileNew,
+        panel::Item::ProfileGuide,
+        panel::Item::ProfileFolder,
+        panel::Item::SystemLink,
+    ] {
+        assert!(devices.contains(&Action::Control(item)), "{item:?}");
+    }
+    for curve in [
+        panel::Curve::System,
+        panel::Curve::Perceptual,
+        panel::Curve::Log,
+    ] {
+        assert!(devices.contains(&Action::VolumeMode(curve)));
+    }
+    let lyrics = actions(LYRICS);
+    for row in 0..Effect::ROWS.len() {
+        assert!(lyrics.contains(&Action::LyricEffect(row)));
+    }
+    assert!(lyrics.contains(&Action::PreviewLyrics));
+    assert!(lyrics.contains(&Action::ToggleLyrics));
+    for index in [0, 1] {
+        assert!(lyrics.contains(&Action::LyricColor(index)));
+    }
+    for tab in GENERAL..=ABOUT {
+        let page = actions(tab);
+        for action in [
+            Action::Control(panel::Item::OptionRow(5)),
+            Action::AutoCheck,
+            Action::CheckUpdate,
+            Action::Style(None),
+            Action::Style(Some(theme::Theme::Light)),
+            Action::Style(Some(theme::Theme::Dark)),
+            Action::Repository,
+            Action::Releases,
+        ] {
+            assert_eq!(page.contains(&action), tab == ABOUT, "{action:?} on {tab}");
+        }
+    }
+}
+
+#[test]
+fn settings_update_button_blocks_duplicate_requests_in_both_themes() {
+    use crate::update::Status;
+    use render::preferences::*;
+    let view = View {
+        tab: ABOUT,
+        ..Default::default()
+    };
+    let button = view
+        .layout()
+        .into_iter()
+        .find(|item| item.0 == Action::CheckUpdate)
+        .unwrap()
+        .1;
+    let mut panel = sample_panel();
+    for theme in [theme::Theme::Dark, theme::Theme::Light] {
+        panel.theme = theme;
+        for (status, enabled) in [
+            (Status::Ready, true),
+            (Status::Checking, false),
+            (Status::New("0.8.1".into()), true),
+            (Status::Downloading(50), false),
+            (Status::Verifying, false),
+            (Status::Current, true),
+            (Status::Failed("失败"), true),
+        ] {
+            panel.update = status;
+            assert_eq!(
+                view.hit(&panel, button.0 + button.2 / 2., button.center_y()),
+                enabled.then_some(Action::CheckUpdate)
+            );
+        }
     }
 }
 
@@ -597,14 +653,13 @@ fn effect_dropdown_prefers_options_and_dismisses_outside_clicks() {
     use render::preferences::*;
     assert_eq!(
         Effect::ROWS.iter().map(|row| row.len()).collect::<Vec<_>>(),
-        [4, 3, 4]
+        [4, 3, 4, 4]
     );
     assert_eq!(Effect::ROWS[0][3].label(), "粒子重组");
     assert_eq!(Effect::ROWS[2][3].label(), "粒子溃散");
     let panel = sample_panel();
     let mut view = View {
         tab: LYRICS,
-        effects: true,
         ..Default::default()
     };
     let trigger = effect_rect(0);
@@ -649,17 +704,18 @@ fn settings_brightness_slider() {
     use render::preferences::*;
     let mut p = sample_panel();
     let v = View {
-        tab: DISPLAYS,
+        tab: DEVICES,
         ..Default::default()
     };
-    assert_eq!(v.hit(&p, 474., 172.), Some(LEVEL));
+    let center = RAIL.0 + RAIL.2 / 2.;
+    assert_eq!(v.hit(&p, center, RAIL.center_y()), Some(LEVEL));
     assert_eq!(
         [
             level_at(10.),
-            level_at(324.),
-            level_at(474.),
-            level_at(624.),
-            level_at(700.)
+            level_at(RAIL.0),
+            level_at(center),
+            level_at(RAIL.0 + RAIL.2),
+            level_at(W as f32)
         ],
         [0, 0, 50, 100, 100]
     );
@@ -668,6 +724,6 @@ fn settings_brightness_slider() {
         Some(devices::Change::Brightness(50))
     );
     p.state.brightness = None;
-    assert_eq!(v.hit(&p, 474., 172.), None);
+    assert_eq!(v.hit(&p, center, RAIL.center_y()), None);
     assert_eq!(p.step(panel::Item::Brightness, 2), None);
 }

@@ -4,7 +4,7 @@
 //! While playing, the lyric clock interpolates `Position + (now - LastUpdatedTime) * rate`
 //! so it advances with the music. Pausing plays the current lines' exit animation and then
 //! hides them; resuming or seeking re-anchors to the real position. Track changes reload lyrics.
-//! Entry, exit and active movement target 120 fps; static holds skip redraws,
+//! Entry, exit and active movement default to 60 fps; static holds skip redraws,
 //! high-resolution timer precision is scoped to animation, and idle loops sleep.
 
 mod config;
@@ -21,7 +21,7 @@ mod soda;
 mod source;
 mod text;
 
-pub(crate) use config::{Direction, Entrance, Exit, Movement, Parameter, Preferences};
+pub(crate) use config::{Direction, Entrance, Exit, FrameRate, Movement, Parameter, Preferences};
 
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -39,7 +39,7 @@ use engine::{ActiveLine, LyricDocument, MotionConfig};
 use overlay::Overlay;
 use player::Player;
 
-const ANIMATION_HZ: u32 = 120;
+const ANIMATION_HZ: u32 = 60;
 const ANIMATION_INTERVAL: Duration = Duration::from_nanos(1_000_000_000 / ANIMATION_HZ as u64);
 const STATIC_INTERVAL: Duration = Duration::from_millis(100);
 const IDLE_INTERVAL: Duration = Duration::from_millis(200);
@@ -93,7 +93,35 @@ struct FramePacer {
     deadline: Option<Instant>,
 }
 
+impl FrameRate {
+    fn interval(self) -> Duration {
+        match self {
+            Self::Low => Duration::from_nanos(33_333_333),
+            Self::High => Duration::from_nanos(8_333_333),
+            Self::Standard | Self::Vsync => ANIMATION_INTERVAL,
+        }
+    }
+}
+
 impl FramePacer {
+    fn wait_time(
+        &mut self,
+        rate: FrameRate,
+        interval: Duration,
+        start: Instant,
+        timer: &mut Option<HighResolutionTimer>,
+    ) -> Duration {
+        let animated = interval == rate.interval();
+        let sync = animated && rate == FrameRate::Vsync;
+        update_frame_timer(timer, animated && !sync);
+        if sync && unsafe { windows::Win32::Graphics::Dwm::DwmFlush() }.is_ok() {
+            self.reset();
+            return Duration::from_millis(1).saturating_sub(start.elapsed());
+        }
+        self.next(interval, start)
+            .saturating_duration_since(Instant::now())
+    }
+
     fn next(&mut self, interval: Duration, frame_start: Instant) -> Instant {
         let deadline = next_deadline(self.deadline, interval, frame_start);
         self.deadline = Some(deadline);
@@ -553,11 +581,11 @@ fn preview(prefs: &Preferences, updates: &Receiver<Command>) -> Result<Option<Co
         let interval = if view.is_static() {
             STATIC_INTERVAL
         } else {
-            ANIMATION_INTERVAL
+            prefs.frame_rate.interval()
         };
-        update_frame_timer(&mut frame_timer, interval == ANIMATION_INTERVAL);
-        let deadline = frame_pacer.next(interval, frame_start);
-        match updates.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        let remaining =
+            frame_pacer.wait_time(prefs.frame_rate, interval, frame_start, &mut frame_timer);
+        match updates.recv_timeout(remaining) {
             Ok(command) => return Ok(Some(command)),
             Err(RecvTimeoutError::Disconnected) => return Err(()),
             Err(RecvTimeoutError::Timeout) => {}
@@ -776,7 +804,7 @@ fn run(mut prefs: Preferences, updates: Receiver<Command>) {
                     interval = if view.is_static() {
                         STATIC_INTERVAL
                     } else {
-                        ANIMATION_INTERVAL
+                        prefs.frame_rate.interval()
                     };
                 }
             } else if let Some(exit) = pause_exit {
@@ -812,7 +840,7 @@ fn run(mut prefs: Preferences, updates: Receiver<Command>) {
                         {
                             overlay = None;
                         }
-                        interval = ANIMATION_INTERVAL;
+                        interval = prefs.frame_rate.interval();
                         last_position = Some(virtual_position);
                     }
                 }
@@ -823,13 +851,12 @@ fn run(mut prefs: Preferences, updates: Receiver<Command>) {
         }
 
         pump_messages();
-        update_frame_timer(&mut frame_timer, interval == ANIMATION_INTERVAL);
-        let deadline = frame_pacer.next(interval, frame_start);
-        let remaining = deadline.saturating_duration_since(Instant::now());
+        let remaining =
+            frame_pacer.wait_time(prefs.frame_rate, interval, frame_start, &mut frame_timer);
         match updates.recv_timeout(remaining) {
             Ok(next) => {
-                let delay =
-                    (frame_start + ANIMATION_INTERVAL).saturating_duration_since(Instant::now());
+                let delay = (frame_start + prefs.frame_rate.interval())
+                    .saturating_duration_since(Instant::now());
                 if !delay.is_zero() {
                     std::thread::sleep(delay);
                 }
@@ -847,9 +874,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn animation_pacing_targets_120_frames_per_second_and_drops_late_frames() {
-        assert_eq!(ANIMATION_HZ, 120);
-        assert_eq!(ANIMATION_INTERVAL, Duration::from_nanos(8_333_333));
+    fn animation_pacing_targets_60_frames_per_second_and_drops_late_frames() {
+        for (rate, hz) in [
+            (FrameRate::Low, 30.),
+            (FrameRate::Standard, 60.),
+            (FrameRate::High, 120.),
+        ] {
+            assert!((rate.interval().as_secs_f64() * hz - 1.).abs() < 1e-6);
+        }
+        assert_eq!(ANIMATION_HZ, 60);
+        assert_eq!(ANIMATION_INTERVAL, Duration::from_nanos(16_666_666));
         assert!((ANIMATION_INTERVAL.as_secs_f64() * f64::from(ANIMATION_HZ) - 1.0).abs() < 1e-6);
 
         let base = Instant::now();
@@ -870,7 +904,7 @@ mod tests {
 
     #[test]
     #[ignore = "Measures Windows timer pacing for one second"]
-    fn animation_timer_paces_120_frames_per_second() {
+    fn animation_timer_paces_60_frames_per_second() {
         let _timer = HighResolutionTimer::acquire();
         let (_sender, receiver) = mpsc::channel::<()>();
         let mut pacer = FramePacer::default();
@@ -881,7 +915,7 @@ mod tests {
         }
         let elapsed = started.elapsed();
         eprintln!(
-            "120 timer waits: {:.1} ms ({:.1} fps)",
+            "60 timer waits: {:.1} ms ({:.1} fps)",
             elapsed.as_secs_f64() * 1000.,
             f64::from(ANIMATION_HZ) / elapsed.as_secs_f64()
         );

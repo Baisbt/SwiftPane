@@ -1,12 +1,21 @@
 use super::*;
 use crate::lyrics::{Parameter, Preferences};
 use crate::render::preferences::{
-    Action, Binding, DISPLAYS, Effect, H, LEVEL, VOLUME, View, W, level_at, lyric_value_at,
+    Action, Binding, DEVICES, Effect, GENERAL, H, LEVEL, View, W, level_at, lyric_value_at,
 };
 use crate::shortcut::Shortcut;
 const CLASS_NAME: PCWSTR = w!("SwiftPane.Settings.1");
-const STYLE: WINDOW_STYLE = WINDOW_STYLE(WS_CAPTION.0 | WS_SYSMENU.0 | WS_MINIMIZEBOX.0);
-const SETTINGS_SCALE: f32 = 1.044;
+const STYLE: WINDOW_STYLE = WINDOW_STYLE(WS_POPUP.0 | WS_SYSMENU.0 | WS_MINIMIZEBOX.0);
+
+fn settings_size(work: RECT, dpi: u32) -> (i32, i32) {
+    let scale = (dpi.max(96) as f32 / 96.)
+        .min((work.right - work.left - 32).max(1) as f32 / W as f32)
+        .min((work.bottom - work.top - 32).max(1) as f32 / H as f32);
+    (
+        (W as f32 * scale).round() as i32,
+        (H as f32 * scale).round() as i32,
+    )
+}
 pub(super) struct Settings {
     pub hwnd: HWND,
     host: HWND,
@@ -96,19 +105,20 @@ impl Transition {
         if canvas.preferences(buf, r, scale, p, v).is_err() {
             return false;
         }
-        let x = (190. * scale).round() as i32;
+        let x = (96. * scale).round() as i32;
+        let top = (60. * scale).round() as i32;
         let dy = ((target - self.from).signum() * 16. * scale * (1. - t)).round() as i32;
         unsafe {
             if dy != 0
                 && BitBlt(
                     buf,
                     x,
-                    dy.max(0),
+                    top + dy.max(0),
                     w - x,
-                    h - dy.abs(),
+                    h - top - dy.abs(),
                     Some(buf),
                     x,
-                    (-dy).max(0),
+                    top + (-dy).max(0),
                     SRCCOPY,
                 )
                 .is_err()
@@ -119,7 +129,21 @@ impl Transition {
                 SourceConstantAlpha: ((1. - t) * 255.).round() as u8,
                 ..Default::default()
             };
-            if !GdiAlphaBlend(buf, x, 0, w - x, h, self.old.dc, x, 0, w - x, h, blend).as_bool() {
+            if !GdiAlphaBlend(
+                buf,
+                x,
+                top,
+                w - x,
+                h - top,
+                self.old.dc,
+                x,
+                top,
+                w - x,
+                h - top,
+                blend,
+            )
+            .as_bool()
+            {
                 return false;
             }
             BitBlt(dc, 0, 0, w, h, Some(buf), 0, 0, SRCCOPY).is_ok()
@@ -232,17 +256,7 @@ pub(super) fn show_settings(host: HWND) -> Result<()> {
         };
         GetMonitorInfoW(MonitorFromWindow(host, MONITOR_DEFAULTTONEAREST), &mut info).ok()?;
         let work = info.rcWork;
-        let dpi = GetDpiForWindow(host).max(96);
-        let scale = (dpi as f32 / 96. * SETTINGS_SCALE)
-            .min((work.right - work.left - 32) as f32 / W as f32)
-            .min((work.bottom - work.top - 90) as f32 / H as f32);
-        let mut r = RECT {
-            right: (W as f32 * scale).round() as i32,
-            bottom: (H as f32 * scale).round() as i32,
-            ..Default::default()
-        };
-        AdjustWindowRectExForDpi(&mut r, STYLE, false, WS_EX_APPWINDOW, dpi)?;
-        let (width, height) = (r.right - r.left, r.bottom - r.top);
+        let (width, height) = settings_size(work, GetDpiForWindow(host));
         let hwnd = CreateWindowExW(
             WS_EX_APPWINDOW,
             CLASS_NAME,
@@ -257,6 +271,18 @@ pub(super) fn show_settings(host: HWND) -> Result<()> {
             Some(instance),
             None,
         )?;
+        let corner = DWMWCP_ROUND.0;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            (&corner as *const i32).cast(),
+            4,
+        );
+        let initial = if matches!(origin, Page::Mixer | Page::Outputs) {
+            DEVICES
+        } else {
+            GENERAL
+        };
         app(|a| {
             a.panel.startup = crate::integration::startup().ok();
             a.panel.takeover = a.integration.enabled();
@@ -268,11 +294,7 @@ pub(super) fn show_settings(host: HWND) -> Result<()> {
 
                 view: View {
                     origin,
-                    tab: if matches!(origin, Page::Mixer | Page::Outputs) {
-                        VOLUME
-                    } else {
-                        0
-                    },
+                    tab: initial,
                     ..Default::default()
                 },
             });
@@ -280,6 +302,9 @@ pub(super) fn show_settings(host: HWND) -> Result<()> {
         if let Err(error) = present(host, hwnd) {
             let _ = DestroyWindow(hwnd);
             return Err(error);
+        }
+        if initial == DEVICES {
+            SetTimer(Some(hwnd), 1, 1500, None);
         }
     }
     Ok(())
@@ -526,11 +551,29 @@ fn invoke(hwnd: HWND, action: Action) {
             return None;
         }
         a.panel.notice = None;
-        Some((s.host, s.view.origin))
+        let origin = if s.view.tab == DEVICES {
+            Page::Mixer
+        } else {
+            s.view.origin
+        };
+        Some((s.host, origin))
     }) else {
         return;
     };
     match action {
+        Action::Minimize => unsafe {
+            let _ = ShowWindow(hwnd, SW_MINIMIZE);
+            return;
+        },
+        Action::Close => unsafe {
+            let _ = DestroyWindow(hwnd);
+            return;
+        },
+        Action::TrayLeft(mixer) => {
+            if app(|state| state.panel.mixer_default != mixer) {
+                activate(host, Item::OptionRow(1));
+            }
+        }
         Action::AutoCheck => app(|a| {
             let on = !a.panel.auto_check;
             if a.preference
@@ -554,19 +597,19 @@ fn invoke(hwnd: HWND, action: Action) {
                 Binding::Mixer => Shortcut::default(),
             }),
         ),
-        Action::ToggleLyrics => toggle_lyrics(),
-        Action::LyricColor(index) => choose_lyric_color(hwnd, index),
-        Action::LyricPage(effects) => app(|state| {
-            if let Some(settings) = state.settings.as_mut() {
-                let view = &mut settings.view;
-                view.effects = effects;
-                view.dropdown = None;
-                view.dropdown_index = None;
-                view.wheel = 0;
-                view.hover = None;
-                view.focus = None;
+        Action::LyricRate(frame_rate) => app(|state| {
+            if state.panel.lyrics.frame_rate != frame_rate {
+                state.apply_lyrics(
+                    Preferences {
+                        frame_rate,
+                        ..state.panel.lyrics
+                    },
+                    true,
+                );
             }
         }),
+        Action::ToggleLyrics => toggle_lyrics(),
+        Action::LyricColor(index) => choose_lyric_color(hwnd, index),
         Action::LyricEffect(row) => {
             app(|state| {
                 let lyrics = state.panel.lyrics;
@@ -617,7 +660,7 @@ fn invoke(hwnd: HWND, action: Action) {
         }
         Action::PreviewLyrics => app(|state| {
             if state.panel.lyrics.opacity == 0 {
-                state.panel.notice = Some("请先在参数设置中调高不透明度。");
+                state.panel.notice = Some("请先调高歌词不透明度。");
             } else if !state.lyric_updates.as_ref().is_some_and(|sender| {
                 sender
                     .send(crate::lyrics::Command {
@@ -628,11 +671,6 @@ fn invoke(hwnd: HWND, action: Action) {
             }) {
                 state.panel.notice = Some("歌词服务未启用，无法预览。");
             }
-        }),
-        Action::LyricDirection(direction) => app(|state| {
-            let mut prefs = state.panel.lyrics;
-            prefs.direction = direction;
-            state.apply_lyrics(prefs, true);
         }),
         Action::LyricSlider(_) => return,
         Action::CheckUpdate => check_version(host),
@@ -665,7 +703,7 @@ fn invoke(hwnd: HWND, action: Action) {
             unsafe {
                 let _ = KillTimer(Some(hwnd), 1);
             }
-            if index == DISPLAYS {
+            if index == DEVICES {
                 unsafe {
                     SetTimer(Some(hwnd), 1, 1500, None);
                 }
@@ -727,7 +765,7 @@ fn adjust(hwnd: HWND, action: Action, delta: i32) {
     redraw(hwnd);
 }
 fn displays() -> bool {
-    app(|a| a.settings.as_ref().is_some_and(|s| s.view.tab == DISPLAYS))
+    app(|a| a.settings.as_ref().is_some_and(|s| s.view.tab == DEVICES))
 }
 fn dropdown_open() -> bool {
     app(|a| {
@@ -771,6 +809,22 @@ fn move_focus(hwnd: HWND, reverse: bool) {
 unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     unsafe {
         match msg {
+            WM_NCHITTEST => {
+                let mut point = POINT {
+                    x: lp.0 as i16 as i32,
+                    y: (lp.0 >> 16) as i16 as i32,
+                };
+                let mut rect = RECT::default();
+                let _ = GetClientRect(hwnd, &mut rect);
+                let scale = rect.right.max(1) as f32 / W as f32;
+                if ScreenToClient(hwnd, &mut point).as_bool()
+                    && (100.0..730.0).contains(&(point.x as f32 / scale))
+                    && (0.0..58.0).contains(&(point.y as f32 / scale))
+                {
+                    return LRESULT(HTCAPTION as isize);
+                }
+                return DefWindowProcW(hwnd, msg, wp, lp);
+            }
             WM_TIMER if wp.0 == ANIMATE => {
                 if IsIconic(hwnd).as_bool() {
                     app(|a| {
@@ -842,13 +896,23 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             }
             WM_DPICHANGED => {
                 let r = &*(lp.0 as *const RECT);
+                let mut info = MONITORINFO {
+                    cbSize: size_of::<MONITORINFO>() as u32,
+                    ..Default::default()
+                };
+                let monitor = MonitorFromRect(r, MONITOR_DEFAULTTONEAREST);
+                let (width, height) = if GetMonitorInfoW(monitor, &mut info).as_bool() {
+                    settings_size(info.rcWork, wp.0 as u16 as u32)
+                } else {
+                    (r.right - r.left, r.bottom - r.top)
+                };
                 let _ = SetWindowPos(
                     hwnd,
                     None,
                     r.left,
                     r.top,
-                    r.right - r.left,
-                    r.bottom - r.top,
+                    width,
+                    height,
                     SWP_NOZORDER | SWP_NOACTIVATE,
                 );
                 redraw(hwnd);
@@ -884,7 +948,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                     let _ = ScreenToClient(hwnd, &mut pt);
                 }
                 let x = pt.x as f32 / scale;
-                if x >= 190. && matches!(msg, WM_LBUTTONDOWN | WM_MOUSEWHEEL) {
+                if x >= 96. && matches!(msg, WM_LBUTTONDOWN | WM_MOUSEWHEEL) {
                     app(|a| {
                         if let Some(s) = a.settings.as_mut() {
                             if s.transition.is_some() {
@@ -1124,6 +1188,24 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             _ => return DefWindowProcW(hwnd, msg, wp, lp),
         }
         LRESULT(0)
+    }
+}
+
+#[test]
+fn settings_size_fits_the_monitor_work_area() {
+    for (width, height, dpi) in [(1920, 1040, 96), (1366, 720, 120), (3840, 2080, 192)] {
+        let work = RECT {
+            left: -width,
+            top: 40,
+            right: 0,
+            bottom: height + 40,
+        };
+        let (client_width, client_height) = settings_size(work, dpi);
+        assert!(client_width <= width - 32 && client_height <= height - 32);
+        assert!((client_width * H - client_height * W).abs() <= W);
+        if dpi == 96 {
+            assert_eq!((client_width, client_height), (W, H));
+        }
     }
 }
 

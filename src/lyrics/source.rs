@@ -446,8 +446,20 @@ pub(super) fn load(player: Player, track: &Track, duration_ms: f64) -> Option<Ly
     {
         return Some(document);
     }
-    soda::load(&track.title, &track.artist, player == Player::Soda)
-        .or_else(|| load_named(&directories(player), track, duration_ms))
+    let lookup = soda::local(&track.title, &track.artist, player == Player::Soda);
+    if let Some(document) = lookup.document {
+        return Some(document);
+    }
+    if let Some(document) = load_named(&directories(player), track, duration_ms) {
+        return Some(document);
+    }
+    if player == Player::Soda {
+        lookup
+            .track_id
+            .and_then(|track_id| soda::online(track_id, &track.title, &track.artist))
+    } else {
+        None
+    }
 }
 
 #[cfg(test)]

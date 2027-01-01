@@ -1694,7 +1694,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                         let keep_screen = a
                             .settings
                             .as_ref()
-                            .is_some_and(|s| s.view.tab == crate::render::preferences::DISPLAYS);
+                            .is_some_and(|s| s.view.tab == crate::render::preferences::DEVICES);
                         a.devices.release_idle(hwnd, keep_screen);
                         let state = &mut a.panel.state;
                         state.mix = None;
