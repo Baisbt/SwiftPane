@@ -9,6 +9,7 @@ use crate::{
     lyrics::{Direction, Entrance, Exit, Movement, Parameter},
     panel::{Curve, Item},
     theme::{Palette, Theme},
+    update::Source,
 };
 
 #[cfg(test)]
@@ -122,6 +123,7 @@ pub enum Action {
     LyricSlider(Parameter),
     LyricColor(usize),
     CheckUpdate,
+    UpdateSource(Source),
     AutoCheck,
     Releases,
     Repository,
@@ -160,6 +162,14 @@ const CLOSE: Rect = Rect(790., 10., 44., 40.);
 
 const TRAY_PANEL: Rect = Rect(653., 358., 76., 34.);
 const TRAY_MIXER: Rect = Rect(729., 358., 80., 34.);
+
+pub const UPDATE_SOURCE_PANEL: Rect = Rect(222., 420., 414., 34.);
+pub const UPDATE_SOURCES: [(Source, Rect); 4] = [
+    (Source::Auto, Rect(226., 423., 68., 28.)),
+    (Source::GitHub, Rect(300., 423., 78., 28.)),
+    (Source::GhProxy, Rect(384., 423., 110., 28.)),
+    (Source::GhProxyNet, Rect(500., 423., 130., 28.)),
+];
 
 const STYLES: [(Option<Theme>, Rect, &str); 3] = [
     (None, Rect(545., 165., 85., 34.), "跟随系统"),
@@ -235,9 +245,16 @@ fn build_controls(tab: usize) -> Vec<(Action, Rect)> {
             items.extend([
                 (Control(OptionRow(5)), Rect(125., 214., 694., 64.)),
                 (CheckUpdate, Rect(677., 362., 114., 46.)),
-                (AutoCheck, Rect(125., 436., 694., 64.)),
-                (Repository, Rect(125., 548., 694., 64.)),
-                (Releases, Rect(125., 612., 694., 64.)),
+            ]);
+            items.extend(
+                UPDATE_SOURCES
+                    .iter()
+                    .map(|(source, rect)| (UpdateSource(*source), *rect)),
+            );
+            items.extend([
+                (AutoCheck, Rect(125., 470., 694., 64.)),
+                (Repository, Rect(125., 582., 694., 64.)),
+                (Releases, Rect(125., 646., 694., 64.)),
             ]);
         }
     }
@@ -288,12 +305,7 @@ impl Action {
     pub fn enabled(self, p: &Panel) -> bool {
         match self {
             LyricColor(1) => p.lyrics.direction != Direction::Solid,
-            CheckUpdate => !matches!(
-                p.update,
-                crate::update::Status::Checking
-                    | crate::update::Status::Downloading(_)
-                    | crate::update::Status::Verifying
-            ),
+            CheckUpdate | UpdateSource(_) => !p.update.busy(),
             Control(item) => p.enabled(item),
             _ => true,
         }
@@ -334,7 +346,7 @@ const SETTINGS_LIGHT: Palette = Palette {
     edge: 0xD5DCE5,
 };
 
-fn settings_palette(theme: Theme) -> &'static Palette {
+pub(crate) fn settings_palette(theme: Theme) -> &'static Palette {
     match theme {
         Theme::Dark => &SETTINGS_DARK,
         Theme::Light => &SETTINGS_LIGHT,
@@ -743,7 +755,7 @@ impl Canvas {
             &self.body,
             c.accent,
         );
-        let banner = Rect(132., 324., 680., 104.);
+        let banner = Rect(132., 324., 680., 138.);
         if let Ok(brush) = gradient(
             &self.target,
             [c.artwork, c.background],
@@ -827,30 +839,63 @@ impl Canvas {
                 c.secondary
             },
         );
-        self.fill(Rect(132., 436., 680., 1.), 0., c.divider);
+        self.label(
+            Rect(154., 420., 64., 34.),
+            "更新源",
+            &self.setting_small,
+            c.secondary,
+        );
+        self.fill(
+            UPDATE_SOURCE_PANEL,
+            10.,
+            if dark { 0x111419 } else { 0xEBEFF5 },
+        );
+        let source_enabled = !panel.update.busy();
+        for (source, rect) in UPDATE_SOURCES {
+            let selected = panel.update_source == source;
+            let action = UpdateSource(source);
+            if selected {
+                self.fill(rect, 7., if dark { 0x323E50 } else { 0xFFFFFF });
+            } else if source_enabled && hot(action) {
+                self.fill(rect, 7., c.hover);
+            }
+            self.label(
+                rect,
+                source.label(),
+                &self.center_title,
+                if !source_enabled {
+                    c.disabled
+                } else if selected {
+                    c.accent
+                } else {
+                    c.secondary
+                },
+            );
+        }
+        self.fill(Rect(132., 470., 680., 1.), 0., c.divider);
         self.settings_copy(
-            436.,
+            470.,
             "启动时自动检查更新",
             "发现新版本时显示红点，手动确认后下载",
             c,
         );
         self.setting_toggle(
-            Rect(740., 446., 70., 44.),
+            Rect(740., 480., 70., 44.),
             panel.auto_check,
             hot(AutoCheck),
             c,
         );
-        self.fill(Rect(132., 500., 680., 1.), 0., c.divider);
+        self.fill(Rect(132., 534., 680., 1.), 0., c.divider);
 
         self.label(
-            Rect(132., 510., 320., 26.),
+            Rect(132., 544., 320., 26.),
             "项目资源",
             &self.body,
             c.accent,
         );
         for (action, rect, label) in [
-            (Repository, Rect(125., 548., 694., 64.), "GitHub 项目主页"),
-            (Releases, Rect(125., 612., 694., 64.), "发布记录与下载"),
+            (Repository, Rect(125., 582., 694., 64.), "GitHub 项目主页"),
+            (Releases, Rect(125., 646., 694., 64.), "发布记录与下载"),
         ] {
             let hot = hot(action);
             if hot {
@@ -869,12 +914,13 @@ impl Canvas {
                 if hot { c.accent } else { c.secondary },
             );
         }
-        self.fill(Rect(132., 612., 680., 1.), 0., c.divider);
-        self.fill(Rect(132., 676., 680., 1.), 0., c.divider);
+        self.fill(Rect(132., 582., 680., 1.), 0., c.divider);
+        self.fill(Rect(132., 646., 680., 1.), 0., c.divider);
+        self.fill(Rect(132., 710., 680., 1.), 0., c.divider);
         if panel.notice.is_none() {
             self.label(
-                Rect(132., 692., 680., 34.),
-                "有新版时，点击「更新并重启」即可安装。更新前将自动校验文件。",
+                Rect(132., 724., 680., 34.),
+                "自动源优先镜像并回退 GitHub；更新文件始终校验 SHA-256 与 x64 头。",
                 &self.setting_small,
                 c.secondary,
             );
@@ -930,7 +976,16 @@ impl Canvas {
         });
         if let Some(message) = message {
             self.label(
-                Rect(132., if v.tab == LYRICS { 727. } else { 708. }, 680., 32.),
+                Rect(
+                    132.,
+                    match v.tab {
+                        LYRICS => 727.,
+                        ABOUT => 724.,
+                        _ => 708.,
+                    },
+                    680.,
+                    32.,
+                ),
                 message,
                 &self.setting_small,
                 c.warning,

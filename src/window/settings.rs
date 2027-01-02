@@ -337,7 +337,8 @@ fn check_version(host: HWND) {
             _ => None,
         };
         let downloading = tag.is_some();
-        a.update_rx = update::start(host, tag);
+        let source = a.panel.update_source;
+        a.update_rx = update::start(host, tag, source);
         a.panel.update = if a.update_rx.is_none() {
             Status::Failed("无法启动更新任务")
         } else if downloading {
@@ -674,6 +675,20 @@ fn invoke(hwnd: HWND, action: Action) {
         }),
         Action::LyricSlider(_) => return,
         Action::CheckUpdate => check_version(host),
+        Action::UpdateSource(source) => app(|a| {
+            if a.panel.update_source == source {
+                return;
+            }
+            if a.preference
+                .as_deref()
+                .is_some_and(|path| crate::update::save_source(path, source).is_ok())
+            {
+                a.panel.update_source = source;
+                a.panel.update = crate::update::Status::Ready;
+            } else {
+                a.panel.notice = Some("无法保存更新源");
+            }
+        }),
         Action::Repository => open_site(hwnd, crate::update::REPO),
         Action::Releases => open_site(hwnd, crate::update::RELEASES),
         Action::Tab(index) => {

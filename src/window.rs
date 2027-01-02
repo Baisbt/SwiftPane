@@ -290,9 +290,13 @@ fn create(preference: Option<std::path::PathBuf>) -> Result<HWND> {
         }
         let devices = Devices::new(hwnd);
         let auto_check = preference.as_deref().is_some_and(crate::update::auto_check);
+        let update_source = preference
+            .as_deref()
+            .map(crate::update::source)
+            .unwrap_or_default();
         // Startup is check-only. A download always requires a separate user action.
         let update_rx = if auto_check {
-            crate::update::start(hwnd, None)
+            crate::update::start(hwnd, None, update_source)
         } else {
             None
         };
@@ -317,6 +321,7 @@ fn create(preference: Option<std::path::PathBuf>) -> Result<HWND> {
                     .unwrap_or_default(),
 
                 auto_check,
+                update_source,
                 update,
                 curve: preference
                     .as_deref()
@@ -1532,7 +1537,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 WM_MBUTTONUP => open_mixer(hwnd),
                 WM_RBUTTONUP => {
                     hide(hwnd);
-                    tray::menu(hwnd, app(|a| a.panel.theme), app(|a| a.panel.mixer_default));
+                    tray::menu(hwnd, app(|state| state.panel.theme));
                 }
                 _ => {}
             },
@@ -1596,7 +1601,29 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 });
                 redraw(hwnd);
             }
-            tray::SET_THEME => set_theme(hwnd, if wp.0 == 3 { Theme::Light } else { Theme::Dark }),
+            WM_DRAWITEM | WM_MEASUREITEM if wp.0 == 0 && lp.0 != 0 => {
+                if app(|state| tray::owner_draw(msg, lp, &state.panel)) {
+                    return LRESULT(1);
+                }
+                return DefWindowProcW(hwnd, msg, wp, lp);
+            }
+            tray::SETTINGS => activate(hwnd, Item::Settings),
+            tray::LYRICS => {
+                settings::toggle_lyrics();
+                settings::repaint();
+            }
+            tray::LEFT_CLICK => {
+                if app(|state| state.panel.mixer_default != (wp.0 == 12)) {
+                    toggle_mixer_default();
+                    settings::repaint();
+                }
+            }
+            tray::SET_THEME => match wp.0 {
+                3 => set_theme(hwnd, Theme::Light),
+                4 => set_theme(hwnd, Theme::Dark),
+                10 => apply_theme(hwnd, Theme::system(), true, true),
+                _ => {}
+            },
             crate::update::READY_MSG => {
                 use crate::update::{Event, Status};
                 let package = app(|a| {

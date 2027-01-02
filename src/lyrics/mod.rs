@@ -600,6 +600,7 @@ fn run(mut prefs: Preferences, updates: Receiver<Command>) {
         }
     }
     let mut overlay: Option<Overlay> = None;
+    let mut overlay_idle_since: Option<Instant> = None;
     let mut smtc = None;
     let mut clock = Clock::new();
     let mut current: Option<(String, Track)> = None;
@@ -788,7 +789,13 @@ fn run(mut prefs: Preferences, updates: Receiver<Command>) {
                         if let Some(view) = overlay.as_mut() {
                             view.hide();
                         }
+                        let now = Instant::now();
+                        let idle_since = *overlay_idle_since.get_or_insert(now);
+                        if now.saturating_duration_since(idle_since) >= Duration::from_secs(10) {
+                            overlay = None;
+                        }
                     } else {
+                        overlay_idle_since = None;
                         if overlay.is_none() {
                             overlay = Overlay::new(&prefs);
                         }

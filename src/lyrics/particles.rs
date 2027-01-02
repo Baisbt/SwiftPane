@@ -211,6 +211,53 @@ pub(super) fn draw(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+pub(super) fn append(
+    field: &ParticleField,
+    rectangles: &mut Vec<D2D_RECT_F>,
+    colors: &mut Vec<D2D1_COLOR_F>,
+    slot: usize,
+    matrix: &Matrix3x2,
+    seed: u64,
+    glyph_index: usize,
+    secondary: bool,
+    entering: bool,
+    progress: f32,
+    envelope: f32,
+) {
+    let Some(&(start, count)) = field.ranges.get(slot) else {
+        return;
+    };
+    let scale = matrix.M11.hypot(matrix.M12);
+    for index in 0..usize::from(count) {
+        let (dx_em, dy_em, motion_alpha, radius_em) =
+            engine::particle_motion(seed, glyph_index, index, entering, progress, secondary);
+        let particle = field.particles[start as usize + index];
+        let alpha = envelope * motion_alpha * f32::from(particle.alpha) / 255.;
+        if alpha <= 0.004 {
+            continue;
+        }
+        let (x, y) = transformed_point(
+            matrix,
+            f32::from(particle.x2) * 0.5 + dx_em * field.em,
+            f32::from(particle.y2) * 0.5 + dy_em * field.em,
+        );
+        let radius = (radius_em * field.em * scale).max(0.45);
+        rectangles.push(D2D_RECT_F {
+            left: x - radius,
+            top: y - radius,
+            right: x + radius,
+            bottom: y + radius,
+        });
+        colors.push(D2D1_COLOR_F {
+            r: f32::from((particle.color >> 16) as u8) / 255.,
+            g: f32::from((particle.color >> 8) as u8) / 255.,
+            b: f32::from(particle.color as u8) / 255.,
+            a: alpha.clamp(0., 1.),
+        });
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -322,5 +369,64 @@ mod tests {
         let (x, y) = transformed_point(&matrix, 4., -2.);
         assert!((x - (100. + 4. * matrix.M11 - 2. * matrix.M21)).abs() < 1e-4);
         assert!((y - (50. + 4. * matrix.M12 - 2. * matrix.M22)).abs() < 1e-4);
+    }
+
+    #[test]
+    fn gpu_sprites_match_sampled_particles_and_keep_finite_bounds() {
+        let mut pixels = vec![0u32; 16 * 16];
+        for y in 2..14 {
+            for x in 2..14 {
+                pixels[y * 16 + x] = 0xFF_00C0FF;
+            }
+        }
+        let glyph = SampleGlyph {
+            source: D2D_RECT_F {
+                left: 0.,
+                top: 0.,
+                right: 16.,
+                bottom: 16.,
+            },
+            index: 0,
+            secondary: false,
+        };
+        let field = sample(&pixels, 16, 16, &[glyph], 32.);
+        let matrix = Matrix3x2 {
+            M11: 1.,
+            M12: 0.,
+            M21: 0.,
+            M22: 1.,
+            M31: 120.,
+            M32: 80.,
+        };
+        let mut rectangles = Vec::new();
+        let mut colors = Vec::new();
+        append(
+            &field,
+            &mut rectangles,
+            &mut colors,
+            0,
+            &matrix,
+            7,
+            0,
+            false,
+            false,
+            0.45,
+            0.8,
+        );
+        assert!(!rectangles.is_empty());
+        assert_eq!(rectangles.len(), colors.len());
+        assert!(rectangles.len() <= field.len());
+        let reach = field.em * 8.;
+        for (rectangle, color) in rectangles.iter().zip(&colors) {
+            assert!(rectangle.left.is_finite() && rectangle.right.is_finite());
+            assert!(rectangle.top.is_finite() && rectangle.bottom.is_finite());
+            assert!(rectangle.right > rectangle.left && rectangle.bottom > rectangle.top);
+            assert!(rectangle.left >= 120. - reach && rectangle.right <= 120. + reach);
+            assert!(rectangle.top >= 80. - reach && rectangle.bottom <= 80. + reach);
+            assert!((0. ..=1.).contains(&color.r));
+            assert!((0. ..=1.).contains(&color.g));
+            assert!((0. ..=1.).contains(&color.b));
+            assert!((0. ..=1.).contains(&color.a));
+        }
     }
 }

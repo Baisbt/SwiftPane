@@ -197,6 +197,7 @@ pub struct Panel {
     pub lyric_warning: Option<&'static str>,
 
     pub auto_check: bool,
+    pub update_source: crate::update::Source,
     pub update: crate::update::Status,
     pub curve: Curve,
     pub(crate) mute_frames: std::collections::HashMap<u64, (f32, std::time::Instant)>,

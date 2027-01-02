@@ -748,6 +748,13 @@ fn lane_entry_complete_ms(
     Some(timing.enter_start_ms + timing.enter_duration_ms)
 }
 
+pub(super) fn entry_complete_ms(item: &ActiveLine, cfg: &MotionConfig) -> f64 {
+    [false, true]
+        .into_iter()
+        .filter_map(|secondary| lane_entry_complete_ms(item, cfg, secondary))
+        .fold(f64::NEG_INFINITY, f64::max)
+}
+
 pub fn evaluate<'a>(
     doc: &'a LyricDocument,
     position_ms: f64,
@@ -792,11 +799,7 @@ pub fn hold_phase(active: &[ActiveLine], position_ms: f64, cfg: &MotionConfig) -
         return false;
     }
     active.iter().all(|item| {
-        let entered_by = [false, true]
-            .into_iter()
-            .filter_map(|secondary| lane_entry_complete_ms(item, cfg, secondary))
-            .fold(f64::NEG_INFINITY, f64::max);
-        position_ms >= entered_by && position_ms < item.hold_end_ms
+        position_ms >= entry_complete_ms(item, cfg) && position_ms < item.hold_end_ms
     })
 }
 

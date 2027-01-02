@@ -292,7 +292,7 @@ fn preview() {
             ] {
                 p.navigate(page);
                 p.update = if suffix == "-badge" {
-                    crate::update::Status::New("0.8.1".into())
+                    crate::update::Status::New("0.9.1".into())
                 } else {
                     Default::default()
                 };
@@ -444,7 +444,7 @@ fn settings_preview() {
             ] {
                 p.auto_check = true;
                 p.update = if section == "badge-about" {
-                    crate::update::Status::New("0.8.1".into())
+                    crate::update::Status::New("0.9.1".into())
                 } else {
                     Default::default()
                 };
@@ -610,6 +610,10 @@ fn settings_pages_group_related_controls() {
         ] {
             assert_eq!(page.contains(&action), tab == ABOUT, "{action:?} on {tab}");
         }
+        for source in crate::update::Source::ALL {
+            let action = Action::UpdateSource(source);
+            assert_eq!(page.contains(&action), tab == ABOUT, "{action:?} on {tab}");
+        }
     }
 }
 
@@ -643,6 +647,36 @@ fn settings_update_button_blocks_duplicate_requests_in_both_themes() {
             assert_eq!(
                 view.hit(&panel, button.0 + button.2 / 2., button.center_y()),
                 enabled.then_some(Action::CheckUpdate)
+            );
+        }
+    }
+}
+
+#[test]
+fn settings_update_sources_are_selectable_and_locked_while_busy() {
+    use crate::update::Status;
+    use render::preferences::*;
+    let view = View {
+        tab: ABOUT,
+        ..Default::default()
+    };
+    let mut panel = sample_panel();
+    assert_eq!(
+        UPDATE_SOURCES.map(|(source, _)| source),
+        crate::update::Source::ALL
+    );
+    for (source, rect) in UPDATE_SOURCES {
+        panel.update_source = source;
+        panel.update = Status::Ready;
+        assert_eq!(
+            view.hit(&panel, rect.0 + rect.2 / 2., rect.center_y()),
+            Some(Action::UpdateSource(source))
+        );
+        for status in [Status::Checking, Status::Downloading(20), Status::Verifying] {
+            panel.update = status;
+            assert_eq!(
+                view.hit(&panel, rect.0 + rect.2 / 2., rect.center_y()),
+                None
             );
         }
     }

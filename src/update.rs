@@ -9,6 +9,61 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const REPO: &str = "https://github.com/Baisbt/SwiftPane";
 pub const RELEASES: &str = "https://github.com/Baisbt/SwiftPane/releases/latest";
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Source {
+    #[default]
+    Auto,
+    GitHub,
+    GhProxy,
+    GhProxyNet,
+}
+
+impl Source {
+    #[cfg(test)]
+    pub const ALL: [Self; 4] = [Self::Auto, Self::GitHub, Self::GhProxy, Self::GhProxyNet];
+
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::GitHub => "github",
+            Self::GhProxy => "gh-proxy.com",
+            Self::GhProxyNet => "ghproxy.net",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "自动",
+            Self::GitHub => "GitHub",
+            Self::GhProxy => "gh-proxy.com",
+            Self::GhProxyNet => "ghproxy.net",
+        }
+    }
+
+    fn parse(value: &str) -> Option<Self> {
+        match value.trim() {
+            "auto" => Some(Self::Auto),
+            "github" => Some(Self::GitHub),
+            "gh-proxy.com" => Some(Self::GhProxy),
+            "ghproxy.net" => Some(Self::GhProxyNet),
+            _ => None,
+        }
+    }
+
+    fn attempts(self) -> &'static [Self] {
+        const AUTO: &[Source] = &[Source::GhProxy, Source::GhProxyNet, Source::GitHub];
+        const GITHUB: &[Source] = &[Source::GitHub];
+        const GH_PROXY: &[Source] = &[Source::GhProxy];
+        const GH_PROXY_NET: &[Source] = &[Source::GhProxyNet];
+        match self {
+            Self::Auto => AUTO,
+            Self::GitHub => GITHUB,
+            Self::GhProxy => GH_PROXY,
+            Self::GhProxyNet => GH_PROXY_NET,
+        }
+    }
+}
+
 #[derive(Default, Debug, PartialEq)]
 pub enum Status {
     #[default]
@@ -26,6 +81,13 @@ impl Status {
     pub fn available(&self) -> bool {
         matches!(self, Self::New(_))
     }
+
+    pub fn busy(&self) -> bool {
+        matches!(
+            self,
+            Self::Checking | Self::Downloading(_) | Self::Verifying
+        )
+    }
 }
 
 pub fn auto_check(path: &Path) -> bool {
@@ -39,6 +101,21 @@ pub fn save_auto_check(path: &Path, enabled: bool) -> std::io::Result<()> {
     fs::write(file, if enabled { "on" } else { "off" })
 }
 
+pub fn source(path: &Path) -> Source {
+    fs::read_to_string(path.with_file_name("update-source.txt"))
+        .ok()
+        .and_then(|value| Source::parse(&value))
+        .unwrap_or_default()
+}
+
+pub fn save_source(path: &Path, source: Source) -> std::io::Result<()> {
+    let file = path.with_file_name("update-source.txt");
+    if let Some(dir) = file.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    fs::write(file, source.key())
+}
+
 #[test]
 fn startup_check_preference_and_badge() {
     let root = std::env::temp_dir().join(format!("swiftpane-pref-{}", std::process::id()));
@@ -48,17 +125,56 @@ fn startup_check_preference_and_badge() {
         save_auto_check(&path, enabled).unwrap();
         assert_eq!(auto_check(&path), enabled);
     }
+    assert_eq!(source(&path), Source::Auto);
+    for wanted in Source::ALL {
+        save_source(&path, wanted).unwrap();
+        assert_eq!(source(&path), wanted);
+    }
+    fs::write(root.join("update-source.txt"), "unknown").unwrap();
+    assert_eq!(source(&path), Source::Auto);
     fs::remove_file(root.join("check-updates.txt")).unwrap();
+    fs::remove_file(root.join("update-source.txt")).unwrap();
     fs::remove_dir(root).unwrap();
     assert!(Status::New("0.4.0".into()).available());
-    for status in [
-        Status::Ready,
-        Status::Checking,
-        Status::Current,
-        Status::Failed("offline"),
-    ] {
+    assert!(Status::Checking.busy());
+    assert!(Status::Downloading(10).busy());
+    assert!(Status::Verifying.busy());
+    for status in [Status::Ready, Status::Current, Status::Failed("offline")] {
         assert!(!status.available());
+        assert!(!status.busy());
     }
+}
+
+#[test]
+fn update_sources_are_fixed_and_ordered() {
+    assert_eq!(
+        Source::Auto.attempts(),
+        &[Source::GhProxy, Source::GhProxyNet, Source::GitHub]
+    );
+    assert_eq!(Source::GitHub.attempts(), &[Source::GitHub]);
+    assert_eq!(Source::GhProxy.attempts(), &[Source::GhProxy]);
+    assert_eq!(Source::GhProxyNet.attempts(), &[Source::GhProxyNet]);
+    assert_eq!(
+        endpoint(Source::GitHub, "github.com", "/Baisbt/file"),
+        Some(("github.com".into(), "/Baisbt/file".into()))
+    );
+    assert_eq!(
+        endpoint(Source::GhProxy, "github.com", "/Baisbt/file"),
+        Some((
+            "gh-proxy.com".into(),
+            "/https://github.com/Baisbt/file".into()
+        ))
+    );
+    assert_eq!(
+        endpoint(Source::GhProxyNet, "github.com", "/Baisbt/file"),
+        Some((
+            "ghproxy.net".into(),
+            "/https://github.com/Baisbt/file".into()
+        ))
+    );
+    assert!(endpoint(Source::GitHub, "evil.invalid", "/file").is_none());
+    assert!(endpoint(Source::GitHub, "github.com", "relative").is_none());
+    assert!(endpoint(Source::Auto, "github.com", "/file").is_none());
 }
 
 struct Handle(*mut c_void);
@@ -80,8 +196,22 @@ struct Request {
     _connection: Handle,
     _session: Handle,
 }
-fn request(path: &str, head: bool) -> Option<(Request, u32)> {
-    https_request("github.com", path, head, None)
+
+fn endpoint(source: Source, host: &str, path: &str) -> Option<(String, String)> {
+    if !path.starts_with('/') || !matches!(host, "github.com" | "api.github.com") {
+        return None;
+    }
+    match source {
+        Source::GitHub => Some((host.to_owned(), path.to_owned())),
+        Source::GhProxy => Some(("gh-proxy.com".into(), format!("/https://{host}{path}"))),
+        Source::GhProxyNet => Some(("ghproxy.net".into(), format!("/https://{host}{path}"))),
+        Source::Auto => None,
+    }
+}
+
+fn request_from(source: Source, host: &str, path: &str, head: bool) -> Option<(Request, u32)> {
+    let (host, path) = endpoint(source, host, path)?;
+    https_request(&host, &path, head, None)
 }
 
 fn https_request(
@@ -184,8 +314,8 @@ pub(crate) fn get_json(host: &str, path: &str, referer: &str) -> Option<String> 
     None
 }
 
-fn location() -> Option<String> {
-    let (response, status) = request("/Baisbt/SwiftPane/releases/latest", true)?;
+fn redirect_location(source: Source, host: &str, path: &str) -> Option<String> {
+    let (response, status) = request_from(source, host, path, true)?;
     let request = &response.request;
     let mut size;
     unsafe {
@@ -218,27 +348,89 @@ fn version(v: &str) -> Option<[u64; 3]> {
     }
     fields.next().is_none().then_some(parts)
 }
-fn compare(current: &str, url: &str) -> Option<Status> {
-    let tag = url
-        .trim()
+
+fn release_tag(url: &str) -> Option<&str> {
+    let url = url.trim().split(['?', '#']).next()?;
+    let path = url
         .strip_prefix("https://github.com")
-        .unwrap_or(url.trim())
-        .strip_prefix("/Baisbt/SwiftPane/releases/tag/")?;
-    let tag = tag.strip_prefix('v')?;
+        .or_else(|| url.strip_prefix("/https://github.com"))?;
+    let tag = path.strip_prefix("/Baisbt/SwiftPane/releases/tag/")?;
+    (!tag.contains('/')).then_some(tag)
+}
+
+fn compare_tag(current: &str, value: &str) -> Option<Status> {
+    let tag = value.trim().strip_prefix('v')?;
+    if tag.contains('/') || tag.contains('?') || tag.contains('#') {
+        return None;
+    }
     Some(match version(tag)?.cmp(&version(current)?) {
         std::cmp::Ordering::Greater => Status::New(tag.to_owned()),
         std::cmp::Ordering::Equal => Status::Current,
         std::cmp::Ordering::Less => Status::Ahead(tag.to_owned()),
     })
 }
-pub fn check() -> Status {
-    match location() {
-        Some(url) => {
-            compare(VERSION, &url).unwrap_or(Status::Failed("无法识别版本号，请查看发布页"))
+
+#[cfg(test)]
+fn compare(current: &str, url: &str) -> Option<Status> {
+    compare_tag(current, release_tag(url)?)
+}
+
+fn api_tag(source: Source) -> Option<String> {
+    let (host, path) = endpoint(
+        source,
+        "api.github.com",
+        "/repos/Baisbt/SwiftPane/releases/latest",
+    )?;
+    let body = get_json(&host, &path, "https://github.com/Baisbt/SwiftPane/releases")?;
+    let object = windows::Data::Json::JsonObject::Parse(&body.into()).ok()?;
+    if object.GetNamedBoolean(&"draft".into()).ok().unwrap_or(true)
+        || object
+            .GetNamedBoolean(&"prerelease".into())
+            .ok()
+            .unwrap_or(true)
+    {
+        return None;
+    }
+    Some(
+        object
+            .GetNamedString(&"tag_name".into())
+            .ok()?
+            .to_string_lossy(),
+    )
+}
+
+fn latest_tag(source: Source) -> Option<String> {
+    match source {
+        Source::GitHub | Source::GhProxyNet => {
+            let location =
+                redirect_location(source, "github.com", "/Baisbt/SwiftPane/releases/latest")?;
+            Some(release_tag(&location)?.to_owned())
         }
-        None => Status::Failed("无法连接 GitHub，请稍后重试"),
+        Source::GhProxy => api_tag(source),
+        Source::Auto => None,
     }
 }
+
+fn failure(source: Source) -> &'static str {
+    match source {
+        Source::Auto => "所有更新源均无法连接，请切换更新源或稍后重试",
+        Source::GitHub => "无法连接 GitHub，请改用镜像源或稍后重试",
+        Source::GhProxy => "无法连接 gh-proxy.com，请切换更新源或稍后重试",
+        Source::GhProxyNet => "无法连接 ghproxy.net，请切换更新源或稍后重试",
+    }
+}
+
+pub fn check(source: Source) -> Status {
+    for candidate in source.attempts() {
+        if let Some(tag) = latest_tag(*candidate)
+            && let Some(status) = compare_tag(VERSION, &tag)
+        {
+            return status;
+        }
+    }
+    Status::Failed(failure(source))
+}
+
 #[test]
 fn compare_release_tags() {
     let url = "https://github.com/Baisbt/SwiftPane/releases/tag/v0.10.0";
@@ -250,13 +442,29 @@ fn compare_release_tags() {
         compare("0.2.0", "https://other.invalid/releases/tag/v1.0.0"),
         None
     );
+    assert_eq!(
+        compare(
+            "0.2.0",
+            "/https://github.com/Baisbt/SwiftPane/releases/tag/v0.10.0"
+        ),
+        Some(Status::New("0.10.0".into()))
+    );
 }
 #[test]
 #[ignore = "Read the public GitHub latest release"]
 fn live_release() {
-    let result = check();
+    let result = check(Source::Auto);
     println!("installed v{VERSION}, status {result:?}");
     assert!(!matches!(result, Status::Failed(_)));
+}
+#[test]
+#[ignore = "Read the public release through each configured source"]
+fn live_sources() {
+    for source in [Source::GhProxy, Source::GhProxyNet, Source::GitHub] {
+        let tag = latest_tag(source);
+        println!("{}: {tag:?}", source.label());
+        assert!(tag.is_some(), "{}", source.label());
+    }
 }
 
 use std::{
@@ -283,8 +491,14 @@ pub enum Event {
 }
 type Outcome<T> = Result<T, &'static str>;
 
-fn fetch(path: &str, limit: usize, mut notify: impl FnMut(u32)) -> Outcome<Vec<u8>> {
-    let (r, status) = request(path, false).ok_or("连接失败，请检查网络")?;
+fn fetch_one(
+    source: Source,
+    path: &str,
+    limit: usize,
+    notify: &mut dyn FnMut(u32),
+) -> Outcome<Vec<u8>> {
+    let (host, path) = endpoint(source, "github.com", path).ok_or("更新源无效")?;
+    let (r, status) = https_request(&host, &path, false, None).ok_or("连接失败，请检查网络")?;
     if status != 200 {
         return Err("发布附件不可用，请稍后重试");
     }
@@ -361,10 +575,9 @@ fn validate(bytes: &[u8], expected: &str) -> Outcome<()> {
     Ok(())
 }
 
-fn download(tag: &str, mut progress: impl FnMut(Status)) -> Outcome<Package> {
-    version(tag).ok_or("版本号无效")?;
+fn download_from(tag: &str, source: Source, progress: &mut dyn FnMut(Status)) -> Outcome<Package> {
     let base = format!("/Baisbt/SwiftPane/releases/download/v{tag}/SwiftPane.exe");
-    let sums = fetch(&format!("{base}.sha256"), 4096, |_| {})?;
+    let sums = fetch_one(source, &format!("{base}.sha256"), 4096, &mut |_| {})?;
     let mut parts = std::str::from_utf8(&sums)
         .map_err(|_| "校验文件无效")?
         .split_whitespace();
@@ -376,8 +589,8 @@ fn download(tag: &str, mut progress: impl FnMut(Status)) -> Outcome<Package> {
     {
         return Err("校验文件格式不正确");
     }
-    let bytes = fetch(&base, 64 * 1024 * 1024, |n| {
-        progress(Status::Downloading(n))
+    let bytes = fetch_one(source, &base, 64 * 1024 * 1024, &mut |n| {
+        progress(Status::Downloading(n));
     })?;
     progress(Status::Verifying);
     validate(&bytes, sha)?;
@@ -387,7 +600,19 @@ fn download(tag: &str, mut progress: impl FnMut(Status)) -> Outcome<Package> {
     })
 }
 
-pub fn start(host: HWND, tag: Option<String>) -> Option<mpsc::Receiver<Event>> {
+fn download(tag: &str, source: Source, mut progress: impl FnMut(Status)) -> Outcome<Package> {
+    version(tag).ok_or("版本号无效")?;
+    let mut last = Err("连接失败，请检查网络");
+    for candidate in source.attempts() {
+        match download_from(tag, *candidate, &mut progress) {
+            Ok(package) => return Ok(package),
+            Err(error) => last = Err(error),
+        }
+    }
+    last
+}
+
+pub fn start(host: HWND, tag: Option<String>, source: Source) -> Option<mpsc::Receiver<Event>> {
     let (tx, rx) = mpsc::channel();
     let h = host.0 as usize;
     std::thread::Builder::new()
@@ -401,9 +626,9 @@ pub fn start(host: HWND, tag: Option<String>) -> Option<mpsc::Receiver<Event>> {
                 }
             };
             let result = match tag {
-                None => Event::Done(check()),
+                None => Event::Done(check(source)),
                 Some(tag) if version(&tag) > version(VERSION) && version(VERSION).is_some() => {
-                    match download(&tag, |p| send(Event::Progress(p))) {
+                    match download(&tag, source, |p| send(Event::Progress(p))) {
                         Ok(package) => Event::Install(package),
                         Err(e) => Event::Done(Status::Failed(e)),
                     }
@@ -547,10 +772,19 @@ fn integrity_and_rollback() {
 #[test]
 #[ignore = "Download and verify public assets without installing them"]
 fn live_download() {
-    let tag = location().unwrap();
-    let version = tag.rsplit_once("/v").unwrap().1;
-    let pkg = download(version, |_| {}).unwrap();
-    println!("v{version} {} bytes SHA-256 {}", pkg.bytes.len(), pkg.sha);
+    let tag = latest_tag(Source::GhProxy)
+        .or_else(|| latest_tag(Source::GitHub))
+        .unwrap();
+    let version = tag.strip_prefix('v').unwrap();
+    for source in [Source::GhProxy, Source::GhProxyNet, Source::GitHub] {
+        let pkg = download(version, source, |_| {}).unwrap();
+        println!(
+            "{} v{version} {} bytes SHA-256 {}",
+            source.label(),
+            pkg.bytes.len(),
+            pkg.sha
+        );
+    }
 }
 
 #[test]
